@@ -82,6 +82,41 @@ def parse_srt_file(srt_path: str) -> List[TimedSubtitle]:
     return results
 
 
+def polish_khmer_for_dubbing(text: str) -> str:
+    """
+    Clean machine-translation artifacts and normalize Khmer text for natural,
+    smooth spoken dubbing without awkward pauses or stray symbols.
+    """
+    if not text:
+        return ""
+
+    # Remove zero-width spaces, BOM, and stray batch delimiter artifacts
+    cleaned = text.replace("\u200b", "").replace("\ufeff", "").replace("\u200c", "").replace("\u200d", "")
+    cleaned = cleaned.replace("@@@", " ").replace("@@", " ")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+
+    # Remove spaces before Khmer/standard punctuation
+    cleaned = re.sub(r"\s+([។ៗ៖?!.,])", r"\1", cleaned)
+    # Remove redundant spaces between consecutive Khmer characters (keeps natural Khmer flow)
+    cleaned = re.sub(r"(?<=[\u1780-\u17ff])\s+(?=[\u1780-\u17ff])", " ", cleaned)
+
+    # Smooth common stiff literal machine-translation phrases into natural spoken Khmer
+    replacements = [
+        ("ខ្ញុំ គិត ថា", "ខ្ញុំគិតថា"),
+        ("វា គឺ ជា", "វាគឺជា"),
+        ("តើ អ្នក", "តើអ្នក"),
+        ("សូម អរគុណ", "អរគុណ"),
+        ("មិន អាច", "មិនអាច"),
+        ("នៅ ក្នុង", "នៅក្នុង"),
+        ("ដើម្បី ឱ្យ", "ដើម្បីឱ្យ"),
+        ("បាន និយាយ ថា", "បាននិយាយថា"),
+    ]
+    for src, dst in replacements:
+        cleaned = cleaned.replace(src, dst)
+
+    return cleaned.strip()
+
+
 def translate_text_to_khmer(text: str) -> str:
     """
     Robust multi-provider translation to Khmer.
@@ -142,16 +177,36 @@ def translate_text_to_khmer(text: str) -> str:
 
 
 def run_command_with_cancel(cmd: List[str], cancel_check: Optional[Callable[[], bool]] = None) -> subprocess.CompletedProcess:
-    """Run subprocess command with immediate cancellation support."""
+    """Run subprocess command with immediate cancellation support and deadlock-free stderr draining."""
     if cancel_check and cancel_check():
         raise InterruptedError("Process cancelled before execution.")
+
+    import threading
+
     proc = subprocess.Popen(
         cmd,
-        stdout=subprocess.PIPE,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         creationflags=0x08000000
     )
+
+    stderr_chunks: List[str] = []
+
+    def _drain_stderr():
+        try:
+            if proc.stderr is not None:
+                for line in proc.stderr:
+                    stderr_chunks.append(line)
+        except Exception:
+            pass
+
+    reader = threading.Thread(target=_drain_stderr, daemon=True)
+    reader.start()
+
     while proc.poll() is None:
         if cancel_check and cancel_check():
             try:
@@ -159,9 +214,10 @@ def run_command_with_cancel(cmd: List[str], cancel_check: Optional[Callable[[], 
             except Exception:
                 pass
             raise InterruptedError("Process cancelled by user.")
-        time.sleep(0.04)
-    stdout, stderr = proc.communicate()
-    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+        time.sleep(0.03)
+
+    reader.join(timeout=1.0)
+    return subprocess.CompletedProcess(cmd, proc.returncode, "", "".join(stderr_chunks))
 
 
 def trim_audio_silence(input_path: str, output_path: str, target_sr: int = 44100, threshold: float = 0.015) -> float:
@@ -300,15 +356,19 @@ class DubbingEngine:
                     data = json.loads(resp.read().decode("utf-8"))
                     if data and data[0]:
                         full_str = "".join(item[0] for item in data[0] if item and item[0])
-                        parts = [p.strip() for p in full_str.split("@@@")]
-                        if len(parts) == len(chunk):
+                        parts = [polish_khmer_for_dubbing(p) for p in full_str.split("@@@")]
+                        if len(parts) == len(chunk) and all(parts):
                             translated_chunk = parts
             except Exception as e:
                 print(f"[Batch Translate Notice]: {e}")
 
-            # Fallback if count mismatch or error: translate line by line
+            # Fallback if count mismatch or error: translate concurrently line by line
             if len(translated_chunk) != len(chunk):
-                translated_chunk = [translate_text_to_khmer(t) for t in chunk]
+                import concurrent.futures
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(chunk))) as pool:
+                    translated_chunk = [
+                        polish_khmer_for_dubbing(res) for res in pool.map(translate_text_to_khmer, chunk)
+                    ]
 
             results.extend(translated_chunk)
             if on_batch_progress:
@@ -658,7 +718,7 @@ class DubbingEngine:
                     print(f"[Synth Worker Notice Line {idx}]: {ex}")
                 return idx, False
 
-            max_workers = min(6, max(1, total_tasks))
+            max_workers = min(8, max(1, total_tasks))
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
                 future_to_idx = {executor.submit(_synth_worker, t): t[0] for t in tasks}
                 for future in concurrent.futures.as_completed(future_to_idx):
@@ -895,17 +955,21 @@ class DubbingEngine:
 
         os.makedirs(os.path.dirname(os.path.abspath(output_video_path)), exist_ok=True)
 
+        audio_ext = os.path.splitext(audio_path)[1].lower()
+        audio_codec_args = ["-c:a", "copy"] if audio_ext in (".m4a", ".aac") else ["-c:a", "aac", "-b:a", "192k"]
+
         if remove_original_sound or background_volume <= 0.0:
             # Map ONLY input 0 video + input 1 Khmer audio (Original video sound is 100% removed!)
             cmd = [
                 self.ffmpeg_path,
+                "-nostdin",
+                "-loglevel", "error",
                 "-i", video_path,
                 "-i", audio_path,
                 "-map", "0:v:0",
                 "-map", "1:a:0",
                 "-c:v", "copy",
-                "-c:a", "aac",
-                "-b:a", "192k",
+                *audio_codec_args,
                 "-shortest",
                 "-y", output_video_path
             ]
@@ -914,6 +978,8 @@ class DubbingEngine:
             filter_str = f"[0:a]volume={background_volume:.2f}[bg];[1:a]volume=1.0[voice];[bg][voice]amix=inputs=2:duration=first[aout]"
             cmd = [
                 self.ffmpeg_path,
+                "-nostdin",
+                "-loglevel", "error",
                 "-i", video_path,
                 "-i", audio_path,
                 "-filter_complex", filter_str,

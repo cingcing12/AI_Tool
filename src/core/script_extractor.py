@@ -119,6 +119,30 @@ class ScriptExtractor:
         self.default_language = default_language
         self.device = device
         self._whisper_model = None
+        self._openai_whisper_model = None
+
+    def _get_openai_whisper_model(self):
+        """Lazy-load and cache OpenAI Whisper model in memory so subsequent runs have 0s load time."""
+        if self._openai_whisper_model is not None:
+            return self._openai_whisper_model
+        import whisper
+        target_model = self.model_size if self.model_size in ("tiny", "base", "small", "medium") else "base"
+        self._openai_whisper_model = whisper.load_model(target_model)
+        return self._openai_whisper_model
+
+    def warmup(self):
+        """Pre-load the active Whisper model in background for instant transcription."""
+        engine = self.get_available_engine()
+        if engine == "faster-whisper":
+            try:
+                self._get_whisper_model()
+            except Exception:
+                pass
+        elif engine == "openai-whisper":
+            try:
+                self._get_openai_whisper_model()
+            except Exception:
+                pass
 
     def get_available_engine(self) -> str:
         """
@@ -217,9 +241,10 @@ class ScriptExtractor:
         from .video_engine import VideoEngine
         ve = VideoEngine()
 
-        # Step 1: Extract speech-enhanced 16kHz audio track
+        # Step 1: Extract 16kHz audio track (Whisper works fastest & cleanest without slow denoise filters)
         temp_wav = os.path.join(ve.temp_dir, f"transcribe_{int(time.time())}.wav")
-        extracted_wav = ve.extract_audio(video_path, temp_wav, enhance_speech=True, cancel_check=cancel_check)
+        use_enhance = (engine == "speech_recognition")
+        extracted_wav = ve.extract_audio(video_path, temp_wav, enhance_speech=use_enhance, cancel_check=cancel_check)
 
         # Fallback to standard extraction if filter failed
         if not extracted_wav or not os.path.exists(extracted_wav) or os.path.getsize(extracted_wav) == 0:
@@ -260,11 +285,10 @@ class ScriptExtractor:
 
             # Check if Whisper produced a meaningful transcript
             has_valid_speech = False
-            if srt_content and len(srt_content.strip()) > 10:
+            if srt_content and len(srt_content.strip()) > 5:
                 lines = [l for l in srt_content.strip().splitlines() if l and not l.isdigit() and "-->" not in l]
                 text_content = " ".join(lines).strip()
-                # Must contain at least 6 meaningful characters (not just single-letter noise)
-                if len(text_content) > 6 and not all(len(w) <= 2 for w in text_content.split()):
+                if len(text_content) >= 2:
                     has_valid_speech = True
 
             if not has_valid_speech:
@@ -367,9 +391,7 @@ class ScriptExtractor:
         if on_progress:
             on_progress("Loading OpenAI Whisper AI model...", 25)
 
-        import whisper
-        target_model = self.model_size if self.model_size in ("tiny", "base", "small", "medium") else "base"
-        model = whisper.load_model(target_model)
+        model = self._get_openai_whisper_model()
 
         if cancel_check and cancel_check():
             raise InterruptedError("Transcription cancelled.")
@@ -377,7 +399,20 @@ class ScriptExtractor:
         if on_progress:
             on_progress("Transcribing audio into precision subtitles (.srt)...", 35)
 
-        kwargs = {"fp16": False}
+        use_fp16 = False
+        try:
+            import torch
+            use_fp16 = torch.cuda.is_available()
+        except Exception:
+            pass
+
+        kwargs = {
+            "fp16": use_fp16,
+            "beam_size": 1,
+            "best_of": 1,
+            "condition_on_previous_text": False,
+            "word_timestamps": True,
+        }
         if language and language not in ("auto", "none"):
             kwargs["language"] = language
 
@@ -388,17 +423,52 @@ class ScriptExtractor:
 
         segments = result.get("segments", [])
         srt_entries: List[str] = []
-        for idx, segment in enumerate(segments, 1):
+        idx = 1
+
+        for segment in segments:
             if cancel_check and cancel_check():
                 raise InterruptedError("Transcription cancelled by user.")
-            text = segment.get("text", "").strip()
-            if not text:
-                continue
-            start_s = float(segment.get("start", 0.0))
-            end_s = float(segment.get("end", start_s + 1.0))
-            start_str = seconds_to_srt_timestamp(start_s)
-            end_str = seconds_to_srt_timestamp(end_s)
-            srt_entries.append(f"{idx}\n{start_str} --> {end_str}\n{text}\n")
+
+            words = segment.get("words") or []
+            if words:
+                # Tighten segment bounds to exact first/last spoken word and split on pauses >= 0.75s
+                groups: List[List[dict]] = []
+                curr_group: List[dict] = []
+                for w in words:
+                    w_txt = str(w.get("word", "")).strip()
+                    if not w_txt:
+                        continue
+                    w_start = float(w.get("start", 0.0))
+                    if curr_group and (w_start - float(curr_group[-1].get("end", w_start))) >= 0.75:
+                        groups.append(curr_group)
+                        curr_group = [w]
+                    else:
+                        curr_group.append(w)
+                if curr_group:
+                    groups.append(curr_group)
+
+                for grp in groups:
+                    grp_text = "".join(str(w.get("word", "")) for w in grp).strip()
+                    if not grp_text:
+                        continue
+                    start_s = float(grp[0].get("start", segment.get("start", 0.0)))
+                    end_s = float(grp[-1].get("end", segment.get("end", start_s + 0.5)))
+                    if end_s <= start_s:
+                        end_s = start_s + 0.4
+                    srt_entries.append(
+                        f"{idx}\n{seconds_to_srt_timestamp(start_s)} --> {seconds_to_srt_timestamp(end_s)}\n{grp_text}\n"
+                    )
+                    idx += 1
+            else:
+                text = segment.get("text", "").strip()
+                if not text:
+                    continue
+                start_s = float(segment.get("start", 0.0))
+                end_s = float(segment.get("end", start_s + 1.0))
+                srt_entries.append(
+                    f"{idx}\n{seconds_to_srt_timestamp(start_s)} --> {seconds_to_srt_timestamp(end_s)}\n{text}\n"
+                )
+                idx += 1
 
         return "\n".join(srt_entries)
 
@@ -580,9 +650,7 @@ class ScriptExtractor:
         if on_progress:
             on_progress("Loading OpenAI Whisper AI model...", 25)
 
-        import whisper
-        target_model = self.model_size if self.model_size in ("tiny", "base", "small", "medium") else "base"
-        model = whisper.load_model(target_model)
+        model = self._get_openai_whisper_model()
 
         if cancel_check and cancel_check():
             raise InterruptedError("Transcription cancelled.")
@@ -590,7 +658,20 @@ class ScriptExtractor:
         if on_progress:
             on_progress("Transcribing audio into precision subtitles (.srt)...", 35)
 
-        kwargs = {"fp16": False}
+        use_fp16 = False
+        try:
+            import torch
+            use_fp16 = torch.cuda.is_available()
+        except Exception:
+            pass
+
+        kwargs = {
+            "fp16": use_fp16,
+            "beam_size": 1,
+            "best_of": 1,
+            "condition_on_previous_text": False,
+            "word_timestamps": True,
+        }
         if language and language not in ("auto", "none"):
             kwargs["language"] = language
 
@@ -601,16 +682,51 @@ class ScriptExtractor:
 
         segments = result.get("segments", [])
         srt_entries: List[str] = []
-        for idx, segment in enumerate(segments, 1):
+        idx = 1
+
+        for segment in segments:
             if cancel_check and cancel_check():
                 raise InterruptedError("Transcription cancelled by user.")
-            text = segment.get("text", "").strip()
-            if not text:
-                continue
-            start_s = float(segment.get("start", 0.0))
-            end_s = float(segment.get("end", start_s + 1.0))
-            start_str = seconds_to_srt_timestamp(start_s)
-            end_str = seconds_to_srt_timestamp(end_s)
-            srt_entries.append(f"{idx}\n{start_str} --> {end_str}\n{text}\n")
+
+            words = segment.get("words") or []
+            if words:
+                # Tighten segment bounds to exact first/last spoken word and split on pauses >= 0.75s
+                groups: List[List[dict]] = []
+                curr_group: List[dict] = []
+                for w in words:
+                    w_txt = str(w.get("word", "")).strip()
+                    if not w_txt:
+                        continue
+                    w_start = float(w.get("start", 0.0))
+                    if curr_group and (w_start - float(curr_group[-1].get("end", w_start))) >= 0.75:
+                        groups.append(curr_group)
+                        curr_group = [w]
+                    else:
+                        curr_group.append(w)
+                if curr_group:
+                    groups.append(curr_group)
+
+                for grp in groups:
+                    grp_text = "".join(str(w.get("word", "")) for w in grp).strip()
+                    if not grp_text:
+                        continue
+                    start_s = float(grp[0].get("start", segment.get("start", 0.0)))
+                    end_s = float(grp[-1].get("end", segment.get("end", start_s + 0.5)))
+                    if end_s <= start_s:
+                        end_s = start_s + 0.4
+                    srt_entries.append(
+                        f"{idx}\n{seconds_to_srt_timestamp(start_s)} --> {seconds_to_srt_timestamp(end_s)}\n{grp_text}\n"
+                    )
+                    idx += 1
+            else:
+                text = segment.get("text", "").strip()
+                if not text:
+                    continue
+                start_s = float(segment.get("start", 0.0))
+                end_s = float(segment.get("end", start_s + 1.0))
+                srt_entries.append(
+                    f"{idx}\n{seconds_to_srt_timestamp(start_s)} --> {seconds_to_srt_timestamp(end_s)}\n{text}\n"
+                )
+                idx += 1
 
         return "\n".join(srt_entries)

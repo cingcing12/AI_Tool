@@ -16,6 +16,8 @@
 
 ### 📖 User Docs
 - [User Manual & Testing](User-Manual-&-Testing-Guide)
+- [Testing Procedures & QA Plan](Testing-Procedures-&-QA-Plan)
+- [Testing Procedures & QA Plan (ខ្មែរ)](Testing-Procedures-&-QA-Plan-KH)
 
 ---
 

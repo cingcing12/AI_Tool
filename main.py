@@ -160,10 +160,10 @@ class VideoTranslateApp(tk.Tk):
         )
         self.btn_load.pack(fill=tk.X, pady=(0, 8))
 
-        # Button 2: Browse (Picks destination folder where outputs are saved)
+        # Button 2: Save To (Select destination folder before starting dubbing)
         self.btn_browse = RoundedButton(
             self.right_card.container,
-            text="Browse Output",
+            text="Save To",
             command=self.browse_output_folder,
             bg_color="#6366f1",
             hover_color="#4f46e5",
@@ -199,21 +199,6 @@ class VideoTranslateApp(tk.Tk):
         )
         self.btn_voice_sample.pack(fill=tk.X, pady=(0, 8))
         self.btn_voice_sample.bind("<Button-3>", lambda e: self.configure_clone_sample())
-
-        # Button: Save Video (Manual save after review)
-        self.btn_save = RoundedButton(
-            self.right_card.container,
-            text="Save Video",
-            command=self.save_video,
-            bg_color="#059669",
-            hover_color="#047857",
-            text_color="#ffffff",
-            radius=12,
-            height=36,
-            font=("Segoe UI", 10, "bold")
-        )
-        self.btn_save.pack(fill=tk.X, pady=(0, 8))
-        self.btn_save.set_state(tk.DISABLED)
 
         # Stop / Cancel Processing Button (At bottom)
         self.btn_cancel = RoundedButton(
@@ -281,7 +266,7 @@ class VideoTranslateApp(tk.Tk):
         )
         self.progress_bar.pack(fill=tk.X)
 
-        # Pre-warm voice samples in a background thread for instant (0.001s) sample playback
+        # Pre-warm voice samples & Whisper model in background for instant response
         def _prewarm_samples():
             try:
                 temp_dir = self.engine.temp_dir
@@ -292,6 +277,7 @@ class VideoTranslateApp(tk.Tk):
                     self.dubbing_engine.synthesize_single_line(sample_text, "Man", man_p)
                 if not (os.path.exists(wom_p) and os.path.getsize(wom_p) > 100):
                     self.dubbing_engine.synthesize_single_line(sample_text, "Woman", wom_p)
+                self.script_extractor.warmup()
             except Exception:
                 pass
         threading.Thread(target=_prewarm_samples, daemon=True).start()
@@ -303,7 +289,6 @@ class VideoTranslateApp(tk.Tk):
             self.btn_browse.set_state(tk.DISABLED)
             self.btn_voice_toggle.set_state(tk.DISABLED)
             self.btn_voice_sample.set_state(tk.DISABLED)
-            self.btn_save.set_state(tk.DISABLED)
             self.btn_start.set_state(tk.DISABLED)
             self.btn_cancel.set_state(tk.NORMAL)
             self.btn_cancel.set_text("Stop Processing")
@@ -315,8 +300,6 @@ class VideoTranslateApp(tk.Tk):
             self.btn_start.set_state(tk.NORMAL)
             self.btn_cancel.set_state(tk.DISABLED)
             self.btn_cancel.set_text("Stop Processing")
-            has_preview = bool(self.last_dubbed_video and os.path.exists(self.last_dubbed_video))
-            self.btn_save.set_state(tk.NORMAL if has_preview else tk.DISABLED)
 
     def _poll_ui_queue(self):
         """Poll thread-safe UI task queue on Tkinter's main event loop."""
@@ -372,7 +355,7 @@ class VideoTranslateApp(tk.Tk):
         self.last_dubbed_video = None
         self.last_dubbed_srt = None
         self.last_dubbed_audio = None
-        self.btn_save.set_state(tk.DISABLED)
+        self.btn_browse.set_colors("#6366f1", "#4f46e5")
 
         # Load video and extract first frame via VideoEngine
         self.player_view.load_video(selected_file)
@@ -447,14 +430,18 @@ class VideoTranslateApp(tk.Tk):
         self.btn_cancel.set_state(tk.DISABLED)
 
     def browse_output_folder(self):
-        """Action 2 (Browse): Select destination folder where outputs will be stored."""
+        """Action 2 (Save To): Select destination folder before starting dubbing."""
         selected_dir = filedialog.askdirectory(
-            title="Select Output Folder",
+            title="Select Save Location",
             initialdir=self.output_folder
         )
         if selected_dir:
             self.output_folder = selected_dir
-            self.status_var.set("Ready")
+            folder_name = os.path.basename(os.path.abspath(selected_dir)) or selected_dir
+            if len(folder_name) > 14:
+                folder_name = folder_name[:11] + "..."
+            self.btn_browse.set_text(f"Save To: {folder_name}")
+            self.status_var.set(f"Save location: {selected_dir}")
 
     def _update_voice_ui(self):
         """Synchronize voice selection buttons, indicators, and colors."""
@@ -609,7 +596,7 @@ class VideoTranslateApp(tk.Tk):
 
         preview_video_path = os.path.join(preview_dir, f"{base_name}_preview_{voice_tag}.mp4")
         preview_srt_path = os.path.join(preview_dir, f"{base_name}_khmer.srt")
-        preview_audio_path = os.path.join(preview_dir, f"{base_name}_khmer_{voice_tag}.mp3")
+        preview_audio_path = os.path.join(preview_dir, f"{base_name}_khmer_{voice_tag}.m4a")
         preview_txt_path = os.path.join(preview_dir, f"{base_name}_khmer.txt")
         source_srt_path = os.path.join(preview_dir, f"{base_name}_subtitles.srt")
 
@@ -812,36 +799,46 @@ class VideoTranslateApp(tk.Tk):
             if cancel_check():
                 raise InterruptedError("Dubbing cancelled by user.")
 
-            # Save preview references (NOT auto-saved into user's output directory!)
-            self.last_dubbed_video = preview_video_path
-            self.last_dubbed_srt = preview_srt_path
-            self.last_dubbed_audio = generated_audio
+            # Save dubbed outputs into user's chosen Save To folder
+            os.makedirs(self.output_folder, exist_ok=True)
+            final_video_path = os.path.join(self.output_folder, f"{base_name}_dubbed_{voice_tag}.mp4")
+            final_srt_path = os.path.join(self.output_folder, f"{base_name}_dubbed_{voice_tag}_khmer.srt")
+            audio_ext = os.path.splitext(generated_audio)[1] or ".m4a"
+            final_audio_path = os.path.join(self.output_folder, f"{base_name}_dubbed_{voice_tag}_khmer{audio_ext}")
+
+            shutil.copy2(preview_video_path, final_video_path)
+            if os.path.exists(preview_srt_path):
+                shutil.copy2(preview_srt_path, final_srt_path)
+            if os.path.exists(generated_audio):
+                shutil.copy2(generated_audio, final_audio_path)
+
+            self.last_dubbed_video = final_video_path
+            self.last_dubbed_srt = final_srt_path
+            self.last_dubbed_audio = final_audio_path
             self.last_video_basename = base_name
             self.last_voice_tag = voice_tag
 
-            self.update_progress_safe("Dubbing Complete! Ready for review 🎉", 100)
+            self.update_progress_safe("Dubbing Complete! 🎉", 100)
 
-            # Prompt success with details and auto-load dubbed video for instant preview review
+            # Prompt success with details and auto-load dubbed video for instant preview
             def _on_success():
                 try:
-                    self.player_view.load_video(preview_video_path)
-                    self.video_path_var.set(preview_video_path)
+                    self.player_view.load_video(final_video_path)
+                    self.video_path_var.set(final_video_path)
                 except Exception:
                     pass
 
-                self.btn_save.set_state(tk.NORMAL)
-                self.btn_save.set_colors("#059669", "#047857")
-                self.status_var.set("Dubbing ready for review! Click Play to watch, then click 'Save Video' to save.")
+                self.btn_browse.set_state(tk.NORMAL)
+                self.status_var.set(f"Saved to: {os.path.basename(final_video_path)}")
 
                 desc = "VoxCPM 2 Cloned Voice" if is_clone else f"{voice} voice"
                 sample_info = f"\n🎙️ Speaker Reference Clip:\n{ref_sample_path}\n" if is_clone and ref_sample_path else ""
                 messagebox.showinfo(
-                    "Dubbing Ready for Review! 🎉",
+                    "Dubbing Complete! 🎉",
                     f"Video successfully dubbed in Khmer ({desc})!\n\n"
-                    f"🎬 The dubbed video is now loaded in the player.\n"
-                    f"▶ Click Play to review the video and listen to the dubbed voice.\n"
+                    f"💾 Saved to:\n{final_video_path}\n"
                     f"{sample_info}\n"
-                    f"💾 It is NOT auto-saved yet! When you are satisfied, click 'Save Video' to save it to your computer."
+                    f"▶ Click Play to watch your dubbed video."
                 )
 
             self.run_on_ui_thread(_on_success)
