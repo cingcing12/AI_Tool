@@ -38,6 +38,7 @@ class VideoTranslateApp(tk.Tk):
         self.configure(bg="#f1f5f9")
 
         # Core Engines
+        self._load_env_keys()
         self.engine = VideoEngine(base_dir=APP_DIR)
         self.script_extractor = ScriptExtractor(model_size="base")
         self.voxcpm_engine = VoxCPMEngine(ffmpeg_path=self.engine.ffmpeg_path, temp_dir=self.engine.temp_dir)
@@ -121,6 +122,37 @@ class VideoTranslateApp(tk.Tk):
         )
         self.player_view.pack(fill=tk.BOTH, expand=True)
 
+        # Script & Translation Live Viewer (Shows extracted script + Khmer translation)
+        script_frame = tk.Frame(self.left_card.container, bg="#ffffff", height=130)
+        script_frame.pack(fill=tk.X, pady=(8, 0))
+        script_frame.pack_propagate(False)
+
+        left_sub = tk.Frame(script_frame, bg="#ffffff")
+        left_sub.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 6))
+        tk.Label(
+            left_sub, text="Extracted Script (Video)", bg="#ffffff", fg="#334155",
+            font=("Segoe UI", 9, "bold")
+        ).pack(anchor="w")
+        self.txt_source_script = tk.Text(
+            left_sub, wrap=tk.WORD, bg="#f8fafc", fg="#0f172a",
+            font=("Segoe UI", 9), relief=tk.FLAT, bd=1, highlightthickness=1,
+            highlightbackground="#cbd5e1", state=tk.DISABLED
+        )
+        self.txt_source_script.pack(fill=tk.BOTH, expand=True, pady=(2, 0))
+
+        right_sub = tk.Frame(script_frame, bg="#ffffff")
+        right_sub.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        tk.Label(
+            right_sub, text="Khmer Translation", bg="#ffffff", fg="#0f766e",
+            font=("Segoe UI", 9, "bold")
+        ).pack(anchor="w")
+        self.txt_khmer_script = tk.Text(
+            right_sub, wrap=tk.WORD, bg="#f0fdfa", fg="#0f172a",
+            font=("Khmer OS Siemreap", 9), relief=tk.FLAT, bd=1, highlightthickness=1,
+            highlightbackground="#99f6e4", state=tk.DISABLED
+        )
+        self.txt_khmer_script.pack(fill=tk.BOTH, expand=True, pady=(2, 0))
+
         # ==========================================
         # RIGHT COLUMN: Rounded Card for Controls
         # 1. Load: Pick and load video file (Top)
@@ -199,6 +231,32 @@ class VideoTranslateApp(tk.Tk):
         )
         self.btn_voice_sample.pack(fill=tk.X, pady=(0, 8))
         self.btn_voice_sample.bind("<Button-3>", lambda e: self.configure_clone_sample())
+
+        # Button 4c: API Settings (Gemini & OpenAI Whisper API Keys)
+        self.btn_api_settings = RoundedButton(
+            self.right_card.container,
+            text="API Settings",
+            command=self.open_api_settings,
+            bg_color="#475569",
+            hover_color="#334155",
+            text_color="#ffffff",
+            radius=12,
+            height=32
+        )
+        self.btn_api_settings.pack(fill=tk.X, pady=(0, 8))
+
+        # Button 4d: Clear Video Cache (Removes cached previews, SRTs, and temp audio)
+        self.btn_clear_cache = RoundedButton(
+            self.right_card.container,
+            text="Clear Cache",
+            command=self.clear_video_cache,
+            bg_color="#f59e0b",
+            hover_color="#d97706",
+            text_color="#ffffff",
+            radius=12,
+            height=32
+        )
+        self.btn_clear_cache.pack(fill=tk.X, pady=(0, 8))
 
         # Stop / Cancel Processing Button (At bottom)
         self.btn_cancel = RoundedButton(
@@ -289,6 +347,8 @@ class VideoTranslateApp(tk.Tk):
             self.btn_browse.set_state(tk.DISABLED)
             self.btn_voice_toggle.set_state(tk.DISABLED)
             self.btn_voice_sample.set_state(tk.DISABLED)
+            self.btn_api_settings.set_state(tk.DISABLED)
+            self.btn_clear_cache.set_state(tk.DISABLED)
             self.btn_start.set_state(tk.DISABLED)
             self.btn_cancel.set_state(tk.NORMAL)
             self.btn_cancel.set_text("Stop Processing")
@@ -297,6 +357,8 @@ class VideoTranslateApp(tk.Tk):
             self.btn_browse.set_state(tk.NORMAL)
             self.btn_voice_toggle.set_state(tk.NORMAL)
             self.btn_voice_sample.set_state(tk.NORMAL)
+            self.btn_api_settings.set_state(tk.NORMAL)
+            self.btn_clear_cache.set_state(tk.NORMAL)
             self.btn_start.set_state(tk.NORMAL)
             self.btn_cancel.set_state(tk.DISABLED)
             self.btn_cancel.set_text("Stop Processing")
@@ -356,6 +418,7 @@ class VideoTranslateApp(tk.Tk):
         self.last_dubbed_srt = None
         self.last_dubbed_audio = None
         self.btn_browse.set_colors("#6366f1", "#4f46e5")
+        self._set_script_viewer(source_text="", khmer_text="")
 
         # Load video and extract first frame via VideoEngine
         self.player_view.load_video(selected_file)
@@ -565,9 +628,194 @@ class VideoTranslateApp(tk.Tk):
                 self.voice_type = prev_voice
                 self._update_voice_ui()
 
+    def _load_env_keys(self):
+        """Load API keys from .env file in project root into os.environ."""
+        env_path = os.path.join(APP_DIR, ".env")
+        if not os.path.exists(env_path):
+            return
+        try:
+            with open(env_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    s = line.strip()
+                    if not s or s.startswith("#") or "=" not in s:
+                        continue
+                    k, v = s.split("=", 1)
+                    k = k.strip()
+                    v = v.strip().strip('"').strip("'")
+                    if k and v:
+                        os.environ[k] = v
+        except Exception:
+            pass
+
+    def open_api_settings(self):
+        """Open a clean dialog to configure Gemini (Translate) & OpenAI Whisper (Extract) API keys."""
+        win = tk.Toplevel(self)
+        win.title("API Settings")
+        win.geometry("460x280")
+        win.resizable(False, False)
+        win.configure(bg="#f8fafc")
+        win.transient(self)
+        win.grab_set()
+
+        tk.Label(
+            win, text="API Configuration (Extract Script & Translate)",
+            bg="#f8fafc", fg="#0f172a", font=("Segoe UI", 11, "bold")
+        ).pack(anchor="w", padx=16, pady=(14, 4))
+
+        tk.Label(
+            win, text="Leave blank to use free Local Whisper + Google Translate.",
+            bg="#f8fafc", fg="#64748b", font=("Segoe UI", 8, "italic")
+        ).pack(anchor="w", padx=16, pady=(0, 10))
+
+        # Gemini API Key
+        tk.Label(
+            win, text="Gemini API Key (For Natural Khmer Translation):",
+            bg="#f8fafc", fg="#334155", font=("Segoe UI", 9, "bold")
+        ).pack(anchor="w", padx=16)
+        gemini_var = tk.StringVar(value=os.environ.get("GEMINI_API_KEY", ""))
+        tk.Entry(win, textvariable=gemini_var, width=54, show="*", font=("Segoe UI", 9)).pack(padx=16, pady=(4, 10), fill=tk.X)
+
+        # OpenAI API Key
+        tk.Label(
+            win, text="OpenAI API Key (Optional - Whisper Cloud Extract):",
+            bg="#f8fafc", fg="#334155", font=("Segoe UI", 9, "bold")
+        ).pack(anchor="w", padx=16)
+        openai_var = tk.StringVar(value=os.environ.get("OPENAI_API_KEY", ""))
+        tk.Entry(win, textvariable=openai_var, width=54, show="*", font=("Segoe UI", 9)).pack(padx=16, pady=(4, 14), fill=tk.X)
+
+        def _save():
+            g_key = gemini_var.get().strip()
+            o_key = openai_var.get().strip()
+            if g_key:
+                os.environ["GEMINI_API_KEY"] = g_key
+            else:
+                os.environ.pop("GEMINI_API_KEY", None)
+            if o_key:
+                os.environ["OPENAI_API_KEY"] = o_key
+            else:
+                os.environ.pop("OPENAI_API_KEY", None)
+
+            env_path = os.path.join(APP_DIR, ".env")
+            try:
+                lines = []
+                if g_key:
+                    lines.append(f"GEMINI_API_KEY={g_key}")
+                if o_key:
+                    lines.append(f"OPENAI_API_KEY={o_key}")
+                with open(env_path, "w", encoding="utf-8") as f:
+                    f.write("\n".join(lines) + ("\n" if lines else ""))
+            except Exception as exc:
+                messagebox.showerror("Error", f"Failed to save .env:\n{exc}", parent=win)
+                return
+
+            self.status_var.set("API settings saved!")
+            messagebox.showinfo("Saved", "API keys saved successfully!", parent=win)
+            win.destroy()
+
+        btn_row = tk.Frame(win, bg="#f8fafc")
+        btn_row.pack(fill=tk.X, padx=16, pady=(4, 12))
+        tk.Button(
+            btn_row, text="Save API Keys", command=_save,
+            bg="#0284c7", fg="#ffffff", font=("Segoe UI", 9, "bold"),
+            relief=tk.FLAT, padx=16, pady=6, cursor="hand2"
+        ).pack(side=tk.RIGHT)
+        tk.Button(
+            btn_row, text="Cancel", command=win.destroy,
+            bg="#e2e8f0", fg="#334155", font=("Segoe UI", 9),
+            relief=tk.FLAT, padx=14, pady=6, cursor="hand2"
+        ).pack(side=tk.RIGHT, padx=(0, 8))
+
+    def clear_video_cache(self):
+        """Clear cached preview videos, subtitles, and temporary TTS session files."""
+        if self.is_processing:
+            return
+
+        # Stop playback so preview video file handles are released on Windows
+        if self.player_view.is_playing:
+            self.player_view.toggle_play_stop()
+        try:
+            self.player_view.audio_player.stop()
+        except Exception:
+            pass
+
+        temp_dir = self.engine.temp_dir
+        removed_count = 0
+        freed_bytes = 0
+
+        # 1. Clear temp/dubbing_preview/
+        preview_dir = os.path.join(temp_dir, "dubbing_preview")
+        if os.path.exists(preview_dir):
+            for name in os.listdir(preview_dir):
+                fpath = os.path.join(preview_dir, name)
+                try:
+                    if os.path.isfile(fpath):
+                        sz = os.path.getsize(fpath)
+                        os.remove(fpath)
+                        removed_count += 1
+                        freed_bytes += sz
+                except Exception:
+                    pass
+
+        # 2. Clear temp/tts_session_* and leftover temp wav/mp3/srt files (keep sample_man/woman)
+        if os.path.exists(temp_dir):
+            for name in os.listdir(temp_dir):
+                full_p = os.path.join(temp_dir, name)
+                if name.startswith("tts_session_") and os.path.isdir(full_p):
+                    try:
+                        for sub in os.listdir(full_p):
+                            sp = os.path.join(full_p, sub)
+                            if os.path.isfile(sp):
+                                freed_bytes += os.path.getsize(sp)
+                        shutil.rmtree(full_p, ignore_errors=True)
+                        removed_count += 1
+                    except Exception:
+                        pass
+                elif name.startswith(("transcribe_", "embedded_sub_", "probe_", "base_tts_")) and os.path.isfile(full_p):
+                    try:
+                        freed_bytes += os.path.getsize(full_p)
+                        os.remove(full_p)
+                        removed_count += 1
+                    except Exception:
+                        pass
+
+        self.last_dubbed_video = None
+        self.last_dubbed_srt = None
+        self.last_dubbed_audio = None
+        self._set_script_viewer(source_text="", khmer_text="")
+
+        # Reload original video into player if one was loaded
+        if self.original_video_path and os.path.exists(self.original_video_path):
+            try:
+                self.player_view.load_video(self.original_video_path)
+            except Exception:
+                pass
+
+        freed_mb = freed_bytes / (1024 * 1024)
+        self.status_var.set(f"Cache cleared ({removed_count} items, {freed_mb:.1f} MB freed)")
+        messagebox.showinfo(
+            "Cache Cleared",
+            f"Removed {removed_count} cached files/folders ({freed_mb:.1f} MB freed).\n\n"
+            "Your next Start Dubbing will extract a fresh script and translation."
+        )
+
+    def _set_script_viewer(self, source_text=None, khmer_text=None):
+        """Safely update the Extracted Script and Khmer Translation boxes on the UI thread."""
+        def _apply():
+            if source_text is not None and hasattr(self, "txt_source_script"):
+                self.txt_source_script.config(state=tk.NORMAL)
+                self.txt_source_script.delete("1.0", tk.END)
+                self.txt_source_script.insert("1.0", source_text)
+                self.txt_source_script.config(state=tk.DISABLED)
+            if khmer_text is not None and hasattr(self, "txt_khmer_script"):
+                self.txt_khmer_script.config(state=tk.NORMAL)
+                self.txt_khmer_script.delete("1.0", tk.END)
+                self.txt_khmer_script.insert("1.0", khmer_text)
+                self.txt_khmer_script.config(state=tk.DISABLED)
+        self.run_on_ui_thread(_apply)
+
     def start_dubbing(self):
-        """Action 5 (Start): Start dubbing to preview. Does not auto-save to output folder."""
-        filepath = self.video_path_var.get()
+        """Action 5 (Start): Start dubbing using the original loaded video."""
+        filepath = self.original_video_path or self.video_path_var.get()
         if not filepath:
             messagebox.showwarning("Notice", "Please click 'Load Video' first!")
             return
@@ -681,6 +929,14 @@ class VideoTranslateApp(tk.Tk):
                     cancel_check=cancel_check
                 )
 
+            # Show extracted source script in the UI viewer
+            if os.path.exists(source_srt_path):
+                try:
+                    with open(source_srt_path, "r", encoding="utf-8", errors="replace") as f_src:
+                        self._set_script_viewer(source_text=f_src.read().strip())
+                except Exception:
+                    pass
+
             if cancel_check():
                 raise InterruptedError("Dubbing cancelled by user.")
 
@@ -693,6 +949,13 @@ class VideoTranslateApp(tk.Tk):
                 on_progress=on_progress,
                 cancel_check=cancel_check
             )
+
+            if os.path.exists(preview_srt_path):
+                try:
+                    with open(preview_srt_path, "r", encoding="utf-8", errors="replace") as f_km:
+                        self._set_script_viewer(khmer_text=f_km.read().strip())
+                except Exception:
+                    pass
 
             if cancel_check():
                 raise InterruptedError("Dubbing cancelled by user.")
@@ -824,7 +1087,6 @@ class VideoTranslateApp(tk.Tk):
             def _on_success():
                 try:
                     self.player_view.load_video(final_video_path)
-                    self.video_path_var.set(final_video_path)
                 except Exception:
                     pass
 

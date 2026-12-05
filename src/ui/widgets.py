@@ -152,11 +152,13 @@ class RoundedButton(tk.Canvas):
         self.radius = radius
         self.font = font
         self.is_disabled = False
+        self.is_pressed = False
 
         self.bind("<Configure>", self._draw)
         self.bind("<Enter>", self._on_enter)
         self.bind("<Leave>", self._on_leave)
-        self.bind("<Button-1>", self._on_click)
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_release)
 
     def _draw(self, event=None):
         self.delete("all")
@@ -165,14 +167,30 @@ class RoundedButton(tk.Canvas):
         if w < 10 or h < 10:
             return
 
-        r = min(self.radius, h // 2, w // 2)
-        color = "#cbd5e1" if self.is_disabled else self.current_bg
+        r = min(self.radius, (h - 4) // 2, w // 2)
+        if self.is_disabled:
+            fill_color = "#cbd5e1"
+            txt_color = "#94a3b8"
+            draw_rounded_rect(self, 1, 1, w - 1, h - 2, r, fill=fill_color, outline="#e2e8f0")
+            self.create_text(w // 2, (h - 1) // 2, text=self.text, fill=txt_color, font=self.font)
+            return
 
-        draw_rounded_rect(self, 0, 0, w, h, r, fill=color, outline="")
+        # Soft drop shadow underneath
+        draw_rounded_rect(self, 2, 3, w - 1, h, r, fill="#cbd5e1", outline="")
+
+        # Tactile press offset
+        offset = 1 if self.is_pressed else 0
+        fill_color = self.hover_color if (self.is_pressed or self.current_bg == self.hover_color) else self.bg_color
+
+        draw_rounded_rect(self, 1, 1 + offset, w - 2, h - 3 + offset, r, fill=fill_color, outline="")
+
+        # Subtle top highlight line for modern 3D pill look
+        if w > 2 * r + 8:
+            self.create_line(r + 4, 2 + offset, w - r - 4, 2 + offset, fill="#ffffff", stipple="gray25", width=1)
 
         self.create_text(
             w // 2,
-            h // 2,
+            (h - 2) // 2 + offset,
             text=self.text,
             fill=self.text_color,
             font=self.font
@@ -195,12 +213,24 @@ class RoundedButton(tk.Canvas):
 
     def _on_leave(self, event):
         if not self.is_disabled:
+            self.is_pressed = False
             self.current_bg = self.bg_color
             self._draw()
 
-    def _on_click(self, event):
-        if not self.is_disabled and self.command:
-            self.command()
+    def _on_press(self, event):
+        if not self.is_disabled:
+            self.is_pressed = True
+            self._draw()
+
+    def _on_release(self, event):
+        if not self.is_disabled:
+            was_pressed = self.is_pressed
+            self.is_pressed = False
+            self._draw()
+            if was_pressed and self.command:
+                x, y = event.x, event.y
+                if 0 <= x <= self.winfo_width() and 0 <= y <= self.winfo_height():
+                    self.command()
 
     def set_state(self, state):
         self.is_disabled = (state == tk.DISABLED)

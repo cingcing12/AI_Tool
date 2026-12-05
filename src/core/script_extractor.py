@@ -241,6 +241,38 @@ class ScriptExtractor:
         from .video_engine import VideoEngine
         ve = VideoEngine()
 
+        # Fast-path: check if the video already has an embedded subtitle stream (takes ~0.05s)
+        try:
+            if ve._has_binary(ve.ffmpeg_path):
+                sub_tmp = os.path.join(ve.temp_dir, f"embedded_sub_{int(time.time())}.srt")
+                cmd_sub = [
+                    ve.ffmpeg_path, "-nostdin", "-loglevel", "error",
+                    "-i", video_path, "-map", "0:s:0", "-f", "srt", "-y", sub_tmp
+                ]
+                subprocess.run(cmd_sub, capture_output=True, creationflags=0x08000000)
+                if os.path.exists(sub_tmp) and os.path.getsize(sub_tmp) > 30:
+                    with open(sub_tmp, "r", encoding="utf-8", errors="replace") as f_sub:
+                        emb_srt = f_sub.read().strip()
+                    try:
+                        os.remove(sub_tmp)
+                    except Exception:
+                        pass
+                    if "-->" in emb_srt:
+                        if output_srt_path:
+                            os.makedirs(os.path.dirname(os.path.abspath(output_srt_path)), exist_ok=True)
+                            with open(output_srt_path, "w", encoding="utf-8") as f_out:
+                                f_out.write(emb_srt)
+                        if on_progress:
+                            on_progress("Extracted embedded subtitles! 🎉", 100)
+                        return emb_srt
+                elif os.path.exists(sub_tmp):
+                    try:
+                        os.remove(sub_tmp)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
         # Step 1: Extract 16kHz audio track (Whisper works fastest & cleanest without slow denoise filters)
         temp_wav = os.path.join(ve.temp_dir, f"transcribe_{int(time.time())}.wav")
         use_enhance = (engine == "speech_recognition")
@@ -261,7 +293,20 @@ class ScriptExtractor:
             if cancel_check and cancel_check():
                 raise InterruptedError("Script extraction cancelled.")
 
-            if engine == "faster-whisper":
+            # Optional fast-path: OpenAI Whisper Cloud API if OPENAI_API_KEY is configured
+            openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
+            if openai_key:
+                try:
+                    srt_content = self._transcribe_openai_api(
+                        extracted_wav, openai_key, language, on_progress, cancel_check=cancel_check
+                    )
+                except InterruptedError:
+                    raise
+                except Exception as api_err:
+                    print(f"[OpenAI Whisper API Notice]: {api_err}. Falling back to Local Whisper.")
+                    srt_content = ""
+
+            if not srt_content and engine == "faster-whisper":
                 try:
                     srt_content = self._transcribe_faster_whisper(
                         extracted_wav, language, on_progress, cancel_check=cancel_check
@@ -325,6 +370,70 @@ class ScriptExtractor:
             on_progress("Script extraction complete! 🎉", 100)
 
         return srt_content
+
+    def _transcribe_openai_api(
+        self,
+        audio_path: str,
+        api_key: str,
+        language: Optional[str],
+        on_progress: Optional[Callable[[str, int], None]],
+        cancel_check: Optional[Callable[[], bool]] = None
+    ) -> str:
+        """Transcribe via OpenAI Whisper Cloud API (whisper-1) using pure Python urllib."""
+        if cancel_check and cancel_check():
+            raise InterruptedError("Transcription cancelled.")
+        if on_progress:
+            on_progress("Transcribing via OpenAI Whisper API...", 35)
+
+        import json
+        import uuid
+        import urllib.request
+
+        boundary = f"----WebKitFormBoundary{uuid.uuid4().hex}"
+        parts = []
+
+        def _add_field(name, val):
+            parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{val}\r\n".encode("utf-8"))
+
+        _add_field("model", "whisper-1")
+        _add_field("response_format", "verbose_json")
+        if language and language not in ("auto", "none"):
+            _add_field("language", language)
+
+        with open(audio_path, "rb") as f_aud:
+            aud_bytes = f_aud.read()
+        parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n"
+            f"Content-Type: audio/wav\r\n\r\n".encode("utf-8") + aud_bytes + b"\r\n"
+        )
+        parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+        body = b"".join(parts)
+
+        req = urllib.request.Request(
+            "https://api.openai.com/v1/audio/transcriptions",
+            data=body,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+            }
+        )
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+
+        segments = data.get("segments") or []
+        srt_entries: List[str] = []
+        for idx, seg in enumerate(segments, 1):
+            txt = str(seg.get("text", "")).strip()
+            if not txt:
+                continue
+            start_s = float(seg.get("start", 0.0))
+            end_s = float(seg.get("end", start_s + 1.0))
+            srt_entries.append(
+                f"{idx}\n{seconds_to_srt_timestamp(start_s)} --> {seconds_to_srt_timestamp(end_s)}\n{txt}\n"
+            )
+        if not srt_entries and data.get("text"):
+            srt_entries.append(f"1\n00:00:00,000 --> 00:00:05,000\n{data['text'].strip()}\n")
+        return "\n".join(srt_entries)
 
     def _transcribe_faster_whisper(
         self,
@@ -417,6 +526,14 @@ class ScriptExtractor:
             kwargs["language"] = language
 
         result = model.transcribe(audio_path, **kwargs)
+
+        # Guard: if auto-detected language produced garbled replacement chars or misdetected Burmese, retry English
+        raw_text_check = (result.get("text") or "").strip()
+        if (not language or language in ("auto", "none")) and raw_text_check:
+            bad_chars = raw_text_check.count("\ufffd") + len(re.findall(r"[\u1000-\u109f]", raw_text_check))
+            if bad_chars > max(3, len(raw_text_check) * 0.25):
+                kwargs["language"] = "en"
+                result = model.transcribe(audio_path, **kwargs)
 
         if cancel_check and cancel_check():
             raise InterruptedError("Transcription cancelled by user.")
@@ -522,102 +639,89 @@ class ScriptExtractor:
             except Exception:
                 pass
 
-        # Method: Overlapping Sliding Window with Prefix Deduplication
-        # Window size: 7.0 seconds
-        # Overlap: 2.0 seconds (step = 5.0 seconds)
+        # Method: Parallel Overlapping Sliding Window with Prefix Deduplication
         window_size = 7.0
         step = 5.0
-        segments: List[SubtitleSegment] = []
-        previous_text = ""
-
+        windows: List[Tuple[int, float, float]] = []
         t = 0.0
-        total_steps = max(1, int(total_duration / step) + 1)
-        step_idx = 0
-
+        idx_w = 0
         while t < total_duration:
-            if cancel_check and cancel_check():
-                raise InterruptedError("Transcription cancelled by user.")
-
             cur_duration = min(window_size, total_duration - t)
             if cur_duration < 0.6:
                 break
+            windows.append((idx_w, t, cur_duration))
+            idx_w += 1
+            t += step
 
-            step_idx += 1
-            if on_progress:
-                pct = min(95, 20 + int((step_idx / total_steps) * 75))
-                on_progress(f"Transcribing {t:.1f}s - {t + cur_duration:.1f}s of {total_duration:.1f}s...", pct)
+        total_steps = max(1, len(windows))
+        raw_results = {}
 
-            raw_text = ""
-            # Pass 1: Primary window
+        def _rec_worker(win):
+            w_idx, w_t, w_dur = win
+            if cancel_check and cancel_check():
+                return w_idx, ""
+            local_rec = sr.Recognizer()
+            local_rec.energy_threshold = 260
+            local_rec.dynamic_energy_threshold = True
+            txt = ""
             try:
                 with sr.AudioFile(audio_path) as source:
-                    audio_data = recognizer.record(source, offset=t, duration=cur_duration)
-                    raw_text = google_recognize_best(recognizer, audio_data, speech_lang=target_lang)
+                    audio_data = local_rec.record(source, offset=w_t, duration=w_dur)
+                    txt = google_recognize_best(local_rec, audio_data, speech_lang=target_lang)
             except Exception:
-                raw_text = ""
-
-            # Pass 2: If primary window returned no text, try sub-slices to catch short or quiet phrases
-            if not raw_text and cur_duration >= 3.5:
-                # Sub-slice 1: First half
+                txt = ""
+            if not txt and target_lang != "km-KH":
                 try:
                     with sr.AudioFile(audio_path) as source:
-                        audio_data = recognizer.record(source, offset=t, duration=min(4.0, cur_duration))
-                        sub1 = google_recognize_best(recognizer, audio_data, speech_lang=target_lang)
-                        if sub1:
-                            raw_text = sub1
+                        audio_data = local_rec.record(source, offset=w_t, duration=w_dur)
+                        txt = google_recognize_best(local_rec, audio_data, speech_lang="km-KH")
                 except Exception:
-                    pass
+                    txt = ""
+            return w_idx, txt
 
-                # Sub-slice 2: Second half
-                if not raw_text and cur_duration >= 4.5:
-                    try:
-                        sub_offset = t + 2.5
-                        sub_dur = cur_duration - 2.5
-                        with sr.AudioFile(audio_path) as source:
-                            audio_data = recognizer.record(source, offset=sub_offset, duration=sub_dur)
-                            sub2 = google_recognize_best(recognizer, audio_data, speech_lang=target_lang)
-                            if sub2:
-                                raw_text = sub2
-                    except Exception:
-                        pass
+        import concurrent.futures
+        completed_w = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, total_steps)) as pool:
+            futs = {pool.submit(_rec_worker, w): w[0] for w in windows}
+            for fut in concurrent.futures.as_completed(futs):
+                if cancel_check and cancel_check():
+                    for f in futs:
+                        f.cancel()
+                    raise InterruptedError("Transcription cancelled by user.")
+                try:
+                    w_idx, txt = fut.result()
+                    raw_results[w_idx] = txt
+                except Exception:
+                    raw_results[futs[fut]] = ""
+                completed_w += 1
+                if on_progress:
+                    pct = min(95, 20 + int((completed_w / total_steps) * 75))
+                    on_progress(f"Transcribing speech ({completed_w}/{total_steps})...", pct)
 
-                # Sub-slice 3: Try Khmer language recognition if English produced no speech
-                if not raw_text and target_lang != "km-KH":
-                    try:
-                        with sr.AudioFile(audio_path) as source:
-                            audio_data = recognizer.record(source, offset=t, duration=cur_duration)
-                            km_candidate = google_recognize_best(recognizer, audio_data, speech_lang="km-KH")
-                            if km_candidate:
-                                raw_text = km_candidate
-                    except Exception:
-                        pass
+        segments: List[SubtitleSegment] = []
+        previous_text = ""
 
+        for w_idx, w_t, w_dur in windows:
+            raw_text = raw_results.get(w_idx, "")
             if raw_text:
                 raw_text = raw_text.strip()
-                # Deduplicate prefix words that were already captured at the end of the previous segment
                 deduped = remove_duplicate_prefix(previous_text, raw_text).strip()
                 if not deduped and raw_text and (not segments or raw_text.lower() != segments[-1].text.lower()):
                     deduped = raw_text
 
                 if deduped:
-                    # Clean up first character capitalization
                     if len(deduped) > 1:
                         deduped = deduped[0].upper() + deduped[1:]
                     elif len(deduped) == 1:
                         deduped = deduped.upper()
 
-                    seg_start = t
-                    seg_end = min(total_duration, t + cur_duration)
-
-                    # Smooth segment start so it doesn't overlap backwards
+                    seg_start = w_t
+                    seg_end = min(total_duration, w_t + w_dur)
                     if segments and seg_start < segments[-1].end:
                         seg_start = segments[-1].end
-
                     if seg_end > seg_start:
                         segments.append(SubtitleSegment(start=seg_start, end=seg_end, text=deduped))
                         previous_text = deduped
-
-            t += step
 
         # Fallback if no speech was detected anywhere in the entire video
         if not segments:
@@ -676,6 +780,14 @@ class ScriptExtractor:
             kwargs["language"] = language
 
         result = model.transcribe(audio_path, **kwargs)
+
+        # Guard: if auto-detected language produced garbled replacement chars or misdetected Burmese, retry English
+        raw_text_check = (result.get("text") or "").strip()
+        if (not language or language in ("auto", "none")) and raw_text_check:
+            bad_chars = raw_text_check.count("\ufffd") + len(re.findall(r"[\u1000-\u109f]", raw_text_check))
+            if bad_chars > max(3, len(raw_text_check) * 0.25):
+                kwargs["language"] = "en"
+                result = model.transcribe(audio_path, **kwargs)
 
         if cancel_check and cancel_check():
             raise InterruptedError("Transcription cancelled by user.")
