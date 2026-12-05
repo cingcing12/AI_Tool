@@ -23,31 +23,54 @@ class VideoEngine:
         self.temp_dir = os.path.join(self.base_dir, "temp")
         os.makedirs(self.temp_dir, exist_ok=True)
 
+    def _can_execute(self, path):
+        """Verify binary exists AND is not blocked by Windows Smart App Control (WinError 4551)."""
+        if not path:
+            return False
+        try:
+            res = subprocess.run(
+                [path, "-version"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=4,
+                creationflags=0x08000000,
+            )
+            return res.returncode == 0
+        except Exception:
+            return False
+
     def _find_binary(self, filename, cmd_name):
+        candidates = []
+
         # 1. Check in bin/
         local_bin = os.path.join(self.base_dir, "bin", filename)
         if os.path.exists(local_bin):
-            return local_bin
+            candidates.append(local_bin)
 
         # 2. Check in root
         root_bin = os.path.join(self.base_dir, filename)
         if os.path.exists(root_bin):
-            return root_bin
+            candidates.append(root_bin)
 
         # 3. Check system PATH
-        which_path = shutil.which(cmd_name) or shutil.which(filename)
-        if which_path:
-            return which_path
+        for name in (cmd_name, filename):
+            which_path = shutil.which(name)
+            if which_path and which_path not in candidates:
+                candidates.append(which_path)
 
         # 4. Fallback to imageio_ffmpeg if looking for ffmpeg
         if "ffmpeg" in cmd_name.lower():
             try:
                 import imageio_ffmpeg
                 exe = imageio_ffmpeg.get_ffmpeg_exe()
-                if exe and os.path.exists(exe):
-                    return exe
+                if exe and os.path.exists(exe) and exe not in candidates:
+                    candidates.append(exe)
             except Exception:
                 pass
+
+        for candidate in candidates:
+            if self._can_execute(candidate):
+                return candidate
 
         return cmd_name
 

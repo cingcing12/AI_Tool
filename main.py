@@ -20,7 +20,8 @@ if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
 from src.ui import RoundedCard, RoundedButton, RoundedProgressBar, YouTubePlayerView
-from src.core import VideoEngine, ScriptExtractor, DubbingEngine, VoxCPMEngine, WindowsAudioPlayer
+from src.core import VideoEngine, ScriptExtractor, DubbingEngine, VoxCPMEngine, WindowsAudioPlayer, ApiKeyManager
+from src.core.api_keys import parse_api_keys
 
 
 class VideoTranslateApp(tk.Tk):
@@ -39,12 +40,14 @@ class VideoTranslateApp(tk.Tk):
 
         # Core Engines
         self.engine = VideoEngine(base_dir=APP_DIR)
-        self.script_extractor = ScriptExtractor(model_size="base")
+        self.api_key_manager = ApiKeyManager(config_path=os.path.join(APP_DIR, ".api_keys.json"))
+        self.script_extractor = ScriptExtractor(model_size="base", api_key_manager=self.api_key_manager)
         self.voxcpm_engine = VoxCPMEngine(ffmpeg_path=self.engine.ffmpeg_path, temp_dir=self.engine.temp_dir)
         self.dubbing_engine = DubbingEngine(
             ffmpeg_path=self.engine.ffmpeg_path,
             temp_dir=self.engine.temp_dir,
-            voxcpm_engine=self.voxcpm_engine
+            voxcpm_engine=self.voxcpm_engine,
+            api_key_manager=self.api_key_manager
         )
         self.sample_player = WindowsAudioPlayer()
 
@@ -138,14 +141,32 @@ class VideoTranslateApp(tk.Tk):
         self.right_card.pack(side=tk.RIGHT, fill=tk.Y)
         self.right_card.pack_propagate(False)
 
+        controls_header = tk.Frame(self.right_card.container, bg="#ffffff", bd=0, highlightthickness=0)
+        controls_header.pack(fill=tk.X, pady=(0, 8))
+
         right_title = tk.Label(
-            self.right_card.container,
+            controls_header,
             text="Controls",
             bg="#ffffff",
             fg="#0f172a",
             font=("Segoe UI", 11, "bold")
         )
-        right_title.pack(anchor="center", pady=(0, 8))
+        right_title.pack(side=tk.LEFT, padx=(4, 0))
+
+        has_keys = self.api_key_manager.has_any_keys()
+        self.btn_api_keys = RoundedButton(
+            controls_header,
+            text="🔑",
+            command=self.open_api_keys_dialog,
+            bg_color="#0d9488" if has_keys else "#e2e8f0",
+            hover_color="#0f766e" if has_keys else "#cbd5e1",
+            text_color="#ffffff" if has_keys else "#0f172a",
+            radius=8,
+            width=34,
+            height=26,
+            font=("Segoe UI Emoji", 10)
+        )
+        self.btn_api_keys.pack(side=tk.RIGHT)
 
         # Button 1: Load (Top position, loads video directly into player)
         self.btn_load = RoundedButton(
@@ -428,6 +449,251 @@ class VideoTranslateApp(tk.Tk):
         self._cancel_event.set()
         self.btn_cancel.set_text("Stopping...")
         self.btn_cancel.set_state(tk.DISABLED)
+
+    def _refresh_api_key_badge(self):
+        """Update the compact 🔑 button color to reflect whether API keys are configured."""
+        has_keys = self.api_key_manager.has_any_keys()
+        self.btn_api_keys.set_colors(
+            "#0d9488" if has_keys else "#e2e8f0",
+            "#0f766e" if has_keys else "#cbd5e1"
+        )
+        self.btn_api_keys.text_color = "#ffffff" if has_keys else "#0f172a"
+        self.btn_api_keys._draw()
+
+    def open_api_keys_dialog(self):
+        """Open a clean modal dialog to manage multiple free-tier Groq & Gemini API keys."""
+        dialog = tk.Toplevel(self)
+        dialog.title("API Keys (Free Tier)")
+        dialog.geometry("480x440")
+        dialog.resizable(False, False)
+        dialog.configure(bg="#f8fafc")
+        dialog.transient(self)
+        dialog.grab_set()
+
+        # Center dialog over main window
+        self.update_idletasks()
+        x = self.winfo_x() + (self.winfo_width() - 480) // 2
+        y = self.winfo_y() + (self.winfo_height() - 440) // 2
+        dialog.geometry(f"+{max(0, x)}+{max(0, y)}")
+
+        container = tk.Frame(dialog, bg="#f8fafc", padx=16, pady=14)
+        container.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(
+            container,
+            text="🔑 Free API Keys (Multi-Key Auto Rotation)",
+            bg="#f8fafc",
+            fg="#0f172a",
+            font=("Segoe UI", 11, "bold"),
+        ).pack(anchor="w")
+
+        tk.Label(
+            container,
+            text="Add 1 or more keys per line. Auto-rotates if free quota (429) is reached.",
+            bg="#f8fafc",
+            fg="#64748b",
+            font=("Segoe UI", 8),
+        ).pack(anchor="w", pady=(2, 10))
+
+        def _paste_into(widget: tk.Text):
+            try:
+                clip = dialog.clipboard_get()
+            except Exception:
+                return "break"
+            if clip:
+                try:
+                    if widget.tag_ranges(tk.SEL):
+                        widget.delete(tk.SEL_FIRST, tk.SEL_LAST)
+                except Exception:
+                    pass
+                widget.insert(tk.INSERT, clip)
+            return "break"
+
+        def _bind_text_clipboard(widget: tk.Text):
+            def _on_ctrl_key(event):
+                # Use Windows virtual keycodes so Ctrl+V/A/C/X work even when Khmer keyboard is active
+                if event.keycode == 86:  # V
+                    return _paste_into(widget)
+                if event.keycode == 65:  # A
+                    widget.tag_add(tk.SEL, "1.0", "end-1c")
+                    return "break"
+                if event.keycode == 67:  # C
+                    try:
+                        sel = widget.get(tk.SEL_FIRST, tk.SEL_LAST)
+                        widget.clipboard_clear()
+                        widget.clipboard_append(sel)
+                    except Exception:
+                        pass
+                    return "break"
+                if event.keycode == 88:  # X
+                    try:
+                        sel = widget.get(tk.SEL_FIRST, tk.SEL_LAST)
+                        widget.clipboard_clear()
+                        widget.clipboard_append(sel)
+                        widget.delete(tk.SEL_FIRST, tk.SEL_LAST)
+                    except Exception:
+                        pass
+                    return "break"
+                return None
+
+            widget.bind("<Control-KeyPress>", _on_ctrl_key)
+            widget.bind("<Control-v>", lambda e: _paste_into(widget))
+            widget.bind("<Control-V>", lambda e: _paste_into(widget))
+            widget.bind("<Shift-Insert>", lambda e: _paste_into(widget))
+
+            menu = tk.Menu(widget, tearoff=0)
+            menu.add_command(label="Paste", command=lambda: _paste_into(widget))
+            menu.add_command(label="Select All", command=lambda: widget.tag_add(tk.SEL, "1.0", "end-1c"))
+            menu.add_command(label="Clear", command=lambda: widget.delete("1.0", tk.END))
+            widget.bind("<Button-3>", lambda e: menu.tk_popup(e.x_root, e.y_root))
+
+        # --- Groq Section ---
+        groq_hdr = tk.Frame(container, bg="#f8fafc")
+        groq_hdr.pack(fill=tk.X)
+        tk.Label(
+            groq_hdr,
+            text="Groq Keys — Transcript (whisper-large-v3-turbo)",
+            bg="#f8fafc",
+            fg="#1e293b",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT)
+
+        groq_box = tk.Text(
+            container,
+            height=4,
+            font=("Consolas", 9),
+            bg="#ffffff",
+            fg="#0f172a",
+            relief=tk.SOLID,
+            bd=1,
+            padx=6,
+            pady=5,
+            undo=True,
+        )
+        tk.Button(
+            groq_hdr,
+            text="📋 Paste",
+            command=lambda: _paste_into(groq_box),
+            bg="#e2e8f0",
+            fg="#0f172a",
+            relief=tk.FLAT,
+            padx=8,
+            pady=1,
+            font=("Segoe UI", 8),
+            cursor="hand2",
+        ).pack(side=tk.RIGHT)
+        groq_box.pack(fill=tk.X, pady=(4, 10))
+        groq_box.insert("1.0", "\n".join(self.api_key_manager.get_groq_keys()))
+        _bind_text_clipboard(groq_box)
+
+        # --- Gemini Section ---
+        gemini_hdr = tk.Frame(container, bg="#f8fafc")
+        gemini_hdr.pack(fill=tk.X)
+        tk.Label(
+            gemini_hdr,
+            text="Gemini Keys — Translate (gemini-3.5-flash-lite / 3.8-flash)",
+            bg="#f8fafc",
+            fg="#1e293b",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT)
+
+        gemini_box = tk.Text(
+            container,
+            height=4,
+            font=("Consolas", 9),
+            bg="#ffffff",
+            fg="#0f172a",
+            relief=tk.SOLID,
+            bd=1,
+            padx=6,
+            pady=5,
+            undo=True,
+        )
+        tk.Button(
+            gemini_hdr,
+            text="📋 Paste",
+            command=lambda: _paste_into(gemini_box),
+            bg="#e2e8f0",
+            fg="#0f172a",
+            relief=tk.FLAT,
+            padx=8,
+            pady=1,
+            font=("Segoe UI", 8),
+            cursor="hand2",
+        ).pack(side=tk.RIGHT)
+        gemini_box.pack(fill=tk.X, pady=(4, 12))
+        gemini_box.insert("1.0", "\n".join(self.api_key_manager.get_gemini_keys()))
+        _bind_text_clipboard(gemini_box)
+
+        dialog.after(50, lambda: (dialog.lift(), dialog.focus_force(), groq_box.focus_set()))
+
+        status_lbl = tk.Label(
+            container,
+            text=f"Saved: {self.api_key_manager.get_status_summary()}",
+            bg="#f8fafc",
+            fg="#0d9488",
+            font=("Segoe UI", 8, "italic"),
+        )
+        status_lbl.pack(anchor="w", pady=(0, 10))
+
+        btn_row = tk.Frame(container, bg="#f8fafc")
+        btn_row.pack(fill=tk.X, side=tk.BOTTOM)
+
+        def _save():
+            g_keys = parse_api_keys(groq_box.get("1.0", tk.END))
+            m_keys = parse_api_keys(gemini_box.get("1.0", tk.END))
+            self.api_key_manager.save(g_keys, m_keys)
+            self._refresh_api_key_badge()
+            self.status_var.set(f"API Keys updated ({self.api_key_manager.get_status_summary()})")
+            dialog.destroy()
+
+        def _clear():
+            groq_box.delete("1.0", tk.END)
+            gemini_box.delete("1.0", tk.END)
+            self.api_key_manager.save([], [])
+            self._refresh_api_key_badge()
+            status_lbl.config(text="Saved: Groq: 0 | Gemini: 0")
+
+        tk.Button(
+            btn_row,
+            text="Save Keys",
+            command=_save,
+            bg="#0d9488",
+            fg="#ffffff",
+            activebackground="#0f766e",
+            activeforeground="#ffffff",
+            relief=tk.FLAT,
+            padx=14,
+            pady=6,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        ).pack(side=tk.RIGHT, padx=(6, 0))
+
+        tk.Button(
+            btn_row,
+            text="Cancel",
+            command=dialog.destroy,
+            bg="#e2e8f0",
+            fg="#0f172a",
+            relief=tk.FLAT,
+            padx=12,
+            pady=6,
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        ).pack(side=tk.RIGHT, padx=(6, 0))
+
+        tk.Button(
+            btn_row,
+            text="Clear All",
+            command=_clear,
+            bg="#fee2e2",
+            fg="#b91c1c",
+            relief=tk.FLAT,
+            padx=10,
+            pady=6,
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        ).pack(side=tk.LEFT)
 
     def browse_output_folder(self):
         """Action 2 (Save To): Select destination folder before starting dubbing."""

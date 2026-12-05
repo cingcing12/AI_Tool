@@ -13,6 +13,9 @@ ENV/
 temp/*
 !temp/.gitkeep
 
+# Local API Keys (Never commit secrets to GitHub)
+.api_keys.json
+
 # Large FFmpeg Binaries (exceeds GitHub 100MB limit)
 bin/*.exe
 !bin/.gitkeep

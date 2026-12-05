@@ -117,9 +117,12 @@ class WindowsAudioPlayer:
         self._send_command(f"PLAY {self.current_start_seconds:.3f}")
 
     def stop(self):
-        """Pause / stop audio playback."""
+        """Pause / stop audio playback without spawning daemon if not running."""
         self.is_playing = False
-        self._send_command("PAUSE")
+        with self._lock:
+            if not self._proc or self._proc.poll() is not None:
+                return
+            self._send_command_unlocked("PAUSE")
 
     def seek(self, seconds: float):
         """Instant audio seek."""

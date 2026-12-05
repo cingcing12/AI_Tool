@@ -102,6 +102,7 @@ class YouTubePlayerView(tk.Canvas):
         latest_stream_frame = None
         latest_timestamp = None
         single_frame = None
+        loaded_payload = None
         finished = False
 
         try:
@@ -112,10 +113,25 @@ class YouTubePlayerView(tk.Canvas):
                     latest_timestamp = extra
                 elif msg_type == "single_frame":
                     single_frame = payload
+                elif msg_type == "loaded":
+                    loaded_payload = (payload, extra)
                 elif msg_type == "finished":
                     finished = True
         except queue.Empty:
             pass
+
+        if loaded_payload is not None:
+            meta, ppm_data = loaded_payload
+            self.duration = meta["duration"]
+            self.video_width = meta["width"]
+            self.video_height = meta["height"]
+            self.has_audio = meta["has_audio"]
+            if ppm_data:
+                self._apply_frame_data(ppm_data)
+            else:
+                self._redraw_full()
+            if self.on_status_change:
+                self.on_status_change("Ready")
 
         # Update stream frame
         if latest_stream_frame is not None and self.is_playing:
@@ -174,7 +190,7 @@ class YouTubePlayerView(tk.Canvas):
         self._stream_thread.start()
 
     def load_video(self, filepath):
-        """Prepare player for a newly selected video file."""
+        """Prepare player for a newly selected video file without blocking the UI thread."""
         if not filepath or not os.path.exists(filepath):
             return
 
@@ -184,23 +200,38 @@ class YouTubePlayerView(tk.Canvas):
         self.current_time = 0.0
         self.current_frame_image = None
 
-        # 1. Fast probe metadata (Duration, Width, Height, Audio)
-        meta = self.engine.probe_video_metadata(filepath)
-        self.duration = meta["duration"]
-        self.video_width = meta["width"]
-        self.video_height = meta["height"]
-        self.has_audio = meta["has_audio"]
-
-        # 2. Setup audio player
-        self.audio_player.load(filepath, has_audio=self.has_audio)
-        self.audio_player.set_volume(0.0 if self.is_muted else self.volume)
-
-        # 3. Extract first frame in memory and render keeping exact aspect ratio
-        tw, th = self._get_target_dimensions()
-        threading.Thread(target=self._extract_frame_worker, args=(0.1, tw, th), daemon=True).start()
         if self.on_status_change:
-            self.on_status_change("Ready")
+            self.on_status_change("Loading video...")
         self._redraw_full()
+
+        tw, th = self._get_target_dimensions()
+        threading.Thread(
+            target=self._load_video_worker,
+            args=(filepath, tw, th),
+            daemon=True,
+        ).start()
+
+    def _load_video_worker(self, filepath, tw, th):
+        """Background worker: probe metadata, prepare audio daemon, and extract first frame."""
+        if self.filepath != filepath:
+            return
+
+        meta = self.engine.probe_video_metadata(filepath)
+        if self.filepath != filepath:
+            return
+
+        try:
+            self.audio_player.load(filepath, has_audio=meta["has_audio"])
+            self.audio_player.set_volume(0.0 if self.is_muted else self.volume)
+        except Exception:
+            pass
+
+        if self.filepath != filepath:
+            return
+
+        ppm_data = self.engine.extract_frame_ppm(filepath, 0.1, tw, th)
+        if self.filepath == filepath:
+            self.frame_queue.put(("loaded", meta, ppm_data))
 
     def _get_target_dimensions(self):
         """

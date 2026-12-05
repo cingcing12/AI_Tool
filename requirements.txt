@@ -1,9 +1,7 @@
 # Production Dependencies for Video Translate & AI Tool
 # Official verified libraries (Pure Python & Windows 11 Smart App Control Safe)
 
-SpeechRecognition>=3.10.0
 imageio-ffmpeg>=0.4.9
 edge-tts>=7.3.1
-deep-translator>=1.11.4
 voxcpm>=2.0.0
 soundfile>=0.12.0
