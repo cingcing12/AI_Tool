@@ -102,6 +102,74 @@ def google_recognize_best(recognizer, audio_data, speech_lang: str = "en-US") ->
     return recognizer.recognize_google(audio_data, language=lang).strip()
 
 
+def split_segments_by_words(
+    segments: List[dict],
+    min_pause: float = 0.30,
+    max_dur: float = 3.8
+) -> List[Tuple[float, float, str]]:
+    """
+    Split speech recognition segments into natural, tightly-timed dialogue units
+    using word-level timestamps to detect pauses, sentence boundaries, and speaker turns.
+    Guarantees accurate real-time synchronization with on-screen subtitles.
+    """
+    subtitles: List[Tuple[float, float, str]] = []
+
+    for seg in segments:
+        words = seg.get("words") or []
+        if not words:
+            text = str(seg.get("text", "")).strip()
+            if text:
+                subtitles.append((float(seg.get("start", 0.0)), float(seg.get("end", 0.0)), text))
+            continue
+
+        current_words: List[str] = []
+        current_start: Optional[float] = None
+
+        for i, w in enumerate(words):
+            if isinstance(w, dict):
+                word_txt = str(w.get("word", ""))
+                w_start = float(w.get("start", 0.0))
+                w_end = float(w.get("end", w_start + 0.1))
+            else:
+                word_txt = str(getattr(w, "word", ""))
+                w_start = float(getattr(w, "start", 0.0))
+                w_end = float(getattr(w, "end", w_start + 0.1))
+
+            if not word_txt.strip():
+                continue
+
+            if current_start is None:
+                current_start = w_start
+            current_words.append(word_txt)
+
+            has_terminal_punct = bool(re.search(r"[.?!。？！!]$", word_txt.strip()))
+
+            has_pause = False
+            if i + 1 < len(words):
+                next_w = words[i + 1]
+                next_start = float(next_w.get("start", w_end) if isinstance(next_w, dict) else getattr(next_w, "start", w_end))
+                if (next_start - w_end) >= min_pause:
+                    has_pause = True
+
+            dur_so_far = w_end - current_start
+            is_too_long = dur_so_far >= max_dur
+
+            if (has_terminal_punct and dur_so_far >= 0.65) or has_pause or is_too_long or (i == len(words) - 1):
+                raw_join = "".join(current_words).strip()
+                has_cjk = any(re.search(r"[\u4e00-\u9fff\u3040-\u30ff]", tok) for tok in current_words)
+                if not has_cjk and len(current_words) > 1 and " " not in raw_join:
+                    clean_text = " ".join(tok.strip() for tok in current_words if tok.strip()).strip()
+                else:
+                    clean_text = re.sub(r"\s+", " ", raw_join).strip()
+                if clean_text:
+                    end_s = max(current_start + 0.25, w_end)
+                    subtitles.append((current_start, end_s, clean_text))
+                current_words = []
+                current_start = None
+
+    return subtitles
+
+
 class ScriptExtractor:
     """
     High-Performance Video Script & Subtitle (SRT) Extractor.
@@ -461,28 +529,37 @@ class ScriptExtractor:
             audio_path,
             language=language,
             vad_filter=True,
-            vad_parameters=dict(min_silence_duration_ms=500),
-            beam_size=5
+            vad_parameters=dict(min_silence_duration_ms=300),
+            beam_size=5,
+            word_timestamps=True
         )
 
         duration = info.duration or 1.0
-        srt_entries: List[str] = []
-        index = 1
-
+        seg_dicts = []
         for segment in segments:
             if cancel_check and cancel_check():
                 raise InterruptedError("Transcription cancelled by user.")
-            text = segment.text.strip()
+            seg_dicts.append({
+                "start": segment.start,
+                "end": segment.end,
+                "text": segment.text,
+                "words": getattr(segment, "words", []) or [],
+            })
+
+        precision_subs = split_segments_by_words(seg_dicts, min_pause=0.30, max_dur=3.8)
+        srt_entries: List[str] = []
+        for index, (start_s, end_s, text) in enumerate(precision_subs, 1):
+            if cancel_check and cancel_check():
+                raise InterruptedError("Transcription cancelled by user.")
             if not text:
                 continue
-            start_str = seconds_to_srt_timestamp(segment.start)
-            end_str = seconds_to_srt_timestamp(segment.end)
+            start_str = seconds_to_srt_timestamp(start_s)
+            end_str = seconds_to_srt_timestamp(end_s)
             srt_entries.append(f"{index}\n{start_str} --> {end_str}\n{text}\n")
-            index += 1
 
             if on_progress and duration > 0:
-                pct = min(95, 35 + int((segment.end / duration) * 60))
-                on_progress(f"Transcribing: {segment.end:.1f}s / {duration:.1f}s", pct)
+                pct = min(95, 35 + int((end_s / duration) * 60))
+                on_progress(f"Transcribing: {end_s:.1f}s / {duration:.1f}s", pct)
 
         return "\n".join(srt_entries)
 
@@ -517,8 +594,9 @@ class ScriptExtractor:
 
         kwargs = {
             "fp16": use_fp16,
-            "beam_size": 1,
-            "best_of": 1,
+            "beam_size": 3,
+            "best_of": 3,
+            "temperature": 0.0,
             "condition_on_previous_text": False,
             "word_timestamps": True,
         }
@@ -527,11 +605,14 @@ class ScriptExtractor:
 
         result = model.transcribe(audio_path, **kwargs)
 
-        # Guard: if auto-detected language produced garbled replacement chars or misdetected Burmese, retry English
+        # Guard: if auto-detected language produced garbled replacement/Burmese/Arabic noise, retry English
         raw_text_check = (result.get("text") or "").strip()
         if (not language or language in ("auto", "none")) and raw_text_check:
-            bad_chars = raw_text_check.count("\ufffd") + len(re.findall(r"[\u1000-\u109f]", raw_text_check))
-            if bad_chars > max(3, len(raw_text_check) * 0.25):
+            bad_chars = (
+                raw_text_check.count("\ufffd")
+                + len(re.findall(r"[\u1000-\u109f\u0600-\u06ff]", raw_text_check))
+            )
+            if bad_chars > max(2, len(raw_text_check) * 0.15):
                 kwargs["language"] = "en"
                 result = model.transcribe(audio_path, **kwargs)
 
@@ -539,53 +620,16 @@ class ScriptExtractor:
             raise InterruptedError("Transcription cancelled by user.")
 
         segments = result.get("segments", [])
+        precision_subs = split_segments_by_words(segments, min_pause=0.30, max_dur=3.8)
         srt_entries: List[str] = []
-        idx = 1
-
-        for segment in segments:
+        for idx, (start_s, end_s, grp_text) in enumerate(precision_subs, 1):
             if cancel_check and cancel_check():
                 raise InterruptedError("Transcription cancelled by user.")
-
-            words = segment.get("words") or []
-            if words:
-                # Tighten segment bounds to exact first/last spoken word and split on pauses >= 0.75s
-                groups: List[List[dict]] = []
-                curr_group: List[dict] = []
-                for w in words:
-                    w_txt = str(w.get("word", "")).strip()
-                    if not w_txt:
-                        continue
-                    w_start = float(w.get("start", 0.0))
-                    if curr_group and (w_start - float(curr_group[-1].get("end", w_start))) >= 0.75:
-                        groups.append(curr_group)
-                        curr_group = [w]
-                    else:
-                        curr_group.append(w)
-                if curr_group:
-                    groups.append(curr_group)
-
-                for grp in groups:
-                    grp_text = "".join(str(w.get("word", "")) for w in grp).strip()
-                    if not grp_text:
-                        continue
-                    start_s = float(grp[0].get("start", segment.get("start", 0.0)))
-                    end_s = float(grp[-1].get("end", segment.get("end", start_s + 0.5)))
-                    if end_s <= start_s:
-                        end_s = start_s + 0.4
-                    srt_entries.append(
-                        f"{idx}\n{seconds_to_srt_timestamp(start_s)} --> {seconds_to_srt_timestamp(end_s)}\n{grp_text}\n"
-                    )
-                    idx += 1
-            else:
-                text = segment.get("text", "").strip()
-                if not text:
-                    continue
-                start_s = float(segment.get("start", 0.0))
-                end_s = float(segment.get("end", start_s + 1.0))
-                srt_entries.append(
-                    f"{idx}\n{seconds_to_srt_timestamp(start_s)} --> {seconds_to_srt_timestamp(end_s)}\n{text}\n"
-                )
-                idx += 1
+            if not grp_text:
+                continue
+            srt_entries.append(
+                f"{idx}\n{seconds_to_srt_timestamp(start_s)} --> {seconds_to_srt_timestamp(end_s)}\n{grp_text}\n"
+            )
 
         return "\n".join(srt_entries)
 

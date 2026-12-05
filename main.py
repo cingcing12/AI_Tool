@@ -891,7 +891,11 @@ class VideoTranslateApp(tk.Tk):
             if cancel_check():
                 raise InterruptedError("Dubbing cancelled by user.")
 
-            # Step 1: Ensure source script is extracted and contains valid content
+            # Probe exact video duration upfront for cache validation and precision timeline alignment
+            meta = self.engine.probe_video_metadata(filepath)
+            video_duration = meta.get("duration", 0.0)
+
+            # Step 1: Ensure source script is extracted and contains valid, non-truncated, fine-grained content
             needs_extraction = True
             if os.path.exists(source_srt_path):
                 try:
@@ -903,7 +907,13 @@ class VideoTranslateApp(tk.Tk):
                     ):
                         # Detect if the existing SRT was created with coarse 5s/7s sliding windows from SpeechRecognition
                         is_coarse_chunked = len(parsed_test) >= 2 and all((s.end - s.start) in (5.0, 7.0) for s in parsed_test[:4])
-                        if is_coarse_chunked and self.script_extractor.get_available_engine() in ("openai-whisper", "faster-whisper"):
+                        has_oversized_chunk = any((s.end - s.start) >= 4.5 for s in parsed_test)
+                        is_truncated_cache = False
+                        if video_duration > 15.0:
+                            last_end = max(s.end for s in parsed_test)
+                            if last_end < (video_duration * 0.65):
+                                is_truncated_cache = True
+                        if (is_coarse_chunked or has_oversized_chunk or is_truncated_cache) and self.script_extractor.get_available_engine() in ("openai-whisper", "faster-whisper"):
                             needs_extraction = True
                         else:
                             needs_extraction = False
@@ -984,10 +994,6 @@ class VideoTranslateApp(tk.Tk):
 
             if cancel_check():
                 raise InterruptedError("Dubbing cancelled by user.")
-
-            # Probe exact video duration for precision timeline alignment
-            meta = self.engine.probe_video_metadata(filepath)
-            video_duration = meta.get("duration", 0.0)
 
             # If Voice Cloning is selected, ensure reference voice sample is ready
             ref_sample_path = None

@@ -4,8 +4,9 @@ __pycache__/
 *$py.class
 *.pyd
 
-# Environments
+# Environments & API Keys
 .env
+.api_keys.json
 .venv/
 venv/
 ENV/
@@ -13,6 +14,8 @@ ENV/
 # Temporary caches
 temp/*
 !temp/.gitkeep
+.temp/
+scratch/
 
 # Large FFmpeg Binaries (exceeds GitHub 100MB limit)
 bin/*.exe
