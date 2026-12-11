@@ -4,7 +4,9 @@ __pycache__/
 *$py.class
 *.pyd
 
-# Environments
+# Environments & API Keys
+.env
+.api_keys.json
 .venv/
 venv/
 ENV/
@@ -12,6 +14,8 @@ ENV/
 # Temporary caches
 temp/*
 !temp/.gitkeep
+.temp/
+scratch/
 
 # Local API Keys (Never commit secrets to GitHub)
 .api_keys.json

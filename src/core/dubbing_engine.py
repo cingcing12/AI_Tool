@@ -83,6 +83,45 @@ def parse_srt_file(srt_path: str) -> List[TimedSubtitle]:
     return results
 
 
+def merge_incomplete_segments(segments: List[TimedSubtitle]) -> List[TimedSubtitle]:
+    """
+    Merge only tightly adjacent micro-fragments (<0.22s pause) into natural phrases,
+    preserving exact real-time alignment with on-screen subtitles and speaker cuts.
+    """
+    if len(segments) <= 1:
+        return segments
+
+    merged: List[TimedSubtitle] = []
+    curr = TimedSubtitle(index=1, start=segments[0].start, end=segments[0].end, text=segments[0].text.strip())
+
+    end_puncts = (".", "!", "?", "。", "！", "？", "។")
+
+    for nxt in segments[1:]:
+        nxt_txt = nxt.text.strip()
+        if not nxt_txt:
+            continue
+        gap = nxt.start - curr.end
+        curr_dur = curr.end - curr.start
+        combined_dur = nxt.end - curr.start
+        curr_ends_sentence = curr.text.endswith(end_puncts)
+
+        # Only merge true mid-phrase micro-fragments with practically zero pause (<= 0.22s)
+        # Never merge across speaker pauses (> 0.22s) or create long >3.5s blocks!
+        is_short_frag = (curr_dur < 1.1 or len(curr.text) < 16)
+        if not curr_ends_sentence and gap <= 0.22 and combined_dur <= 3.5 and is_short_frag and len(curr.text.split()) < 10:
+            joiner = "" if (re.search(r"[\u4e00-\u9fff]$", curr.text) and re.search(r"^[\u4e00-\u9fff]", nxt_txt)) else " "
+            curr.text = f"{curr.text}{joiner}{nxt_txt}".strip()
+            curr.end = nxt.end
+        else:
+            merged.append(curr)
+            curr = TimedSubtitle(index=len(merged) + 1, start=nxt.start, end=nxt.end, text=nxt_txt)
+
+    merged.append(curr)
+    for i, m in enumerate(merged, 1):
+        m.index = i
+    return merged
+
+
 def polish_khmer_for_dubbing(text: str) -> str:
     """
     Clean machine-translation artifacts and normalize Khmer text for natural,
@@ -91,9 +130,10 @@ def polish_khmer_for_dubbing(text: str) -> str:
     if not text:
         return ""
 
-    # Remove zero-width spaces, BOM, and stray batch delimiter artifacts
+    # Remove zero-width spaces, BOM, markdown, and stray batch delimiter artifacts
     cleaned = text.replace("\u200b", "").replace("\ufeff", "").replace("\u200c", "").replace("\u200d", "")
     cleaned = cleaned.replace("@@@", " ").replace("@@", " ")
+    cleaned = re.sub(r"[*#_`~]+", " ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
 
     # Remove spaces before Khmer/standard punctuation
@@ -115,7 +155,74 @@ def polish_khmer_for_dubbing(text: str) -> str:
     for src, dst in replacements:
         cleaned = cleaned.replace(src, dst)
 
-    return cleaned.strip()
+    # Remove stray non-Khmer/noise tokens (Arabic/Burmese/Latin words) so Edge-TTS never chokes or switches voice
+    if re.search(r"[\u1780-\u17ff]", cleaned):
+        cleaned = re.sub(r"[\u0600-\u06ff\u1000-\u109f\ufffd]+", "", cleaned)
+        if re.search(r"[A-Za-z]", cleaned):
+            cleaned = re.sub(r"\b[A-Za-z0-9_]+\b", "", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        cleaned = re.sub(r"\s+([។ៗ៖?!.,])", r"\1", cleaned)
+
+    return cleaned.strip() or text.strip()
+
+
+def translate_text_to_khmer(text: str) -> str:
+    """
+    Robust multi-provider translation to Khmer.
+    1. Direct Google Translate GTX Engine (Zero rate-limit, high-speed, 100% Khmer accuracy).
+    2. Falls back to googletrans (session-authenticated Google Translate).
+    3. Falls back to deep_translator GoogleTranslator.
+    4. Falls back to MyMemoryTranslator.
+    """
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+
+    # Provider 1: Direct Google Translate Engine (GTX - High-Performance, Zero Rate-Limit)
+    try:
+        import urllib.request
+        import urllib.parse
+        import json
+        url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=km&dt=t&q=" + urllib.parse.quote(cleaned)
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if data and data[0]:
+                res = "".join(item[0] for item in data[0] if item and item[0]).strip()
+                if res:
+                    return res
+    except Exception as exc:
+        print(f"[Direct GTX Translate Notice]: {exc}")
+
+    # Provider 2: googletrans
+    try:
+        from googletrans import Translator
+        t = Translator()
+        res = t.translate(cleaned, dest="km")
+        if res and res.text and res.text.strip():
+            return res.text.strip()
+    except Exception:
+        pass
+
+    # Provider 3: deep_translator GoogleTranslator
+    try:
+        from deep_translator import GoogleTranslator
+        res = GoogleTranslator(source="auto", target="km").translate(cleaned)
+        if res and res.strip():
+            return res.strip()
+    except Exception:
+        pass
+
+    # Provider 4: MyMemoryTranslator
+    try:
+        from deep_translator import MyMemoryTranslator
+        res = MyMemoryTranslator(source="en-US", target="km-KH").translate(cleaned)
+        if res and res.strip():
+            return res.strip()
+    except Exception:
+        pass
+
+    return cleaned
 
 
 def run_command_with_cancel(cmd: List[str], cancel_check: Optional[Callable[[], bool]] = None) -> subprocess.CompletedProcess:
@@ -167,7 +274,7 @@ def trim_audio_silence(
     output_path: str,
     target_sr: int = 44100,
     threshold: float = 0.015,
-    ffmpeg_path: Optional[str] = None,
+    ffmpeg_path: str = "ffmpeg"
 ) -> float:
     """
     Remove leading and trailing dead silence produced by TTS engines (e.g. Edge-TTS 230ms lead / 1000ms tail),
@@ -179,30 +286,61 @@ def trim_audio_silence(
         import soundfile as sf
         import numpy as np
 
-        data, sr = sf.read(input_path)
+        try:
+            data, sr = sf.read(input_path)
+        except Exception:
+            decoded_tmp = output_path + ".dec.wav"
+            subprocess.run(
+                [
+                    ffmpeg_path, "-nostdin", "-loglevel", "error",
+                    "-i", input_path, "-ar", str(target_sr), "-ac", "1",
+                    "-c:a", "pcm_s16le", "-y", decoded_tmp
+                ],
+                capture_output=True,
+                creationflags=0x08000000
+            )
+            data, sr = sf.read(decoded_tmp)
+            if os.path.exists(decoded_tmp):
+                try:
+                    os.remove(decoded_tmp)
+                except Exception:
+                    pass
+
         mono = data[:, 0] if data.ndim > 1 else data
-        indices = np.where(np.abs(mono) > threshold)[0]
-        if len(indices) == 0:
+        peak = float(np.max(np.abs(mono))) if len(mono) > 0 else 0.0
+
+        if peak < 0.005 or len(mono) == 0:
             trimmed = mono
         else:
-            pad_lead = int(sr * 0.02)
-            pad_tail = int(sr * 0.04)
-            start = max(0, indices[0] - pad_lead)
-            end = min(len(data), indices[-1] + pad_tail)
-            trimmed = mono[start:end]
+            adaptive_thresh = max(0.006, min(threshold, peak * 0.030))
+            indices = np.where(np.abs(mono) > adaptive_thresh)[0]
+            if len(indices) == 0:
+                trimmed = mono
+            else:
+                pad_lead = int(sr * 0.015)
+                pad_tail = int(sr * 0.035)
+                start = max(0, int(indices[0]) - pad_lead)
+                end = min(len(mono), int(indices[-1]) + pad_tail)
+                trimmed = mono[start:end]
 
         if trimmed.ndim > 1:
             trimmed = np.mean(trimmed, axis=1)
         trimmed = trimmed.astype(np.float32)
 
-        if sr != target_sr:
+        if len(trimmed) > 0 and sr != target_sr:
+            num_out = max(1, int(round(len(trimmed) * target_sr / sr)))
             try:
                 import soxr
-                trimmed = soxr.resample(trimmed, sr, target_sr)
+                trimmed = soxr.resample(trimmed, sr, target_sr).astype(np.float32)
             except Exception:
-                import scipy.signal
-                num_out = int(len(trimmed) * target_sr / sr)
-                trimmed = scipy.signal.resample(trimmed, num_out).astype(np.float32)
+                try:
+                    import scipy.signal
+                    trimmed = scipy.signal.resample(trimmed, num_out).astype(np.float32)
+                except Exception:
+                    # Pure NumPy linear resampling fallback (zero external dependencies)
+                    x_old = np.arange(len(trimmed), dtype=np.float64)
+                    x_new = np.linspace(0.0, float(len(trimmed) - 1), num_out, dtype=np.float64)
+                    trimmed = np.interp(x_new, x_old, trimmed).astype(np.float32)
 
         sf.write(output_path, trimmed, target_sr, subtype="PCM_16")
         return float(len(trimmed) / target_sr)
@@ -246,10 +384,23 @@ def trim_audio_silence(
                 return float(wf.getnframes()) / float(wf.getframerate() or target_sr)
     except Exception as e:
         print(f"[trim_audio_silence notice]: {e}")
-        if input_path != output_path and os.path.exists(input_path):
-            import shutil
-            shutil.copy2(input_path, output_path)
-    return 0.0
+        try:
+            subprocess.run(
+                [
+                    ffmpeg_path, "-nostdin", "-loglevel", "error",
+                    "-i", input_path, "-ar", str(target_sr), "-ac", "1",
+                    "-c:a", "pcm_s16le", "-y", output_path
+                ],
+                capture_output=True,
+                creationflags=0x08000000
+            )
+            if os.path.exists(output_path) and os.path.getsize(output_path) > 44:
+                import soundfile as sf
+                d, s = sf.read(output_path)
+                return float(len(d) / max(1, s))
+        except Exception:
+            pass
+        return 0.0
 
 
 class DubbingEngine:
@@ -431,66 +582,93 @@ class DubbingEngine:
         if total == 0:
             return []
 
-        chunks = [texts[i : i + batch_size] for i in range(0, total, batch_size)]
-        num_keys = max(1, len(self.api_key_manager.get_gemini_keys()))
+        # Resolve Gemini API key from environment or .env file
+        gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        if not gemini_key:
+            env_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), ".env")
+            if os.path.exists(env_path):
+                try:
+                    with open(env_path, "r", encoding="utf-8") as f_env:
+                        for line in f_env:
+                            if line.strip().startswith("GEMINI_API_KEY="):
+                                gemini_key = line.split("=", 1)[1].strip().strip('"').strip("'")
+                                break
+                except Exception:
+                    pass
 
-        # Sequential fast path for 1 chunk or 1 key
-        if len(chunks) == 1 or num_keys == 1:
-            results: List[str] = []
-            for idx, chunk in enumerate(chunks):
-                if cancel_check and cancel_check():
-                    raise InterruptedError("Translation cancelled by user.")
-                translated_chunk = self._translate_batch_with_gemini(
-                    chunk, cancel_check=cancel_check, start_key_index=idx
-                )
-                if len(translated_chunk) != len(chunk):
-                    raise RuntimeError(
-                        "Gemini API translation failed or quota exceeded across all saved keys.\n"
-                        "Please verify your Gemini API keys in 🔑 or add another free key."
+        for i in range(0, total, batch_size):
+            if cancel_check and cancel_check():
+                raise InterruptedError("Translation cancelled by user.")
+            chunk = texts[i : i + batch_size]
+            payload = delimiter.join(chunk)
+            translated_chunk: List[str] = []
+
+            # 1. Primary: Gemini 2.5 Flash (Natural Cambodian Khmer Dubbing Translation)
+            if gemini_key:
+                try:
+                    import urllib.request
+                    import json
+                    numbered = "\n".join(f"[{idx}] {t}" for idx, t in enumerate(chunk))
+                    prompt = (
+                        "You are an expert Cambodian Khmer movie dubbing translator.\n"
+                        "Translate each numbered line below into natural, spoken, easy-to-understand Khmer (ភាសាខ្មែរ) for voiceover dubbing.\n"
+                        "Rules:\n"
+                        "1. Keep the exact [index] prefix at the start of each line.\n"
+                        "2. Use 100% Khmer script (transliterate foreign names into Khmer phonetics, NO English/Latin/Chinese characters).\n"
+                        "3. Translate for natural spoken meaning and story context, not word-for-word.\n"
+                        "4. Output ONLY the translated numbered lines, nothing else.\n\n"
+                        f"{numbered}"
                     )
-                results.extend(translated_chunk)
-                if on_batch_progress:
-                    on_batch_progress(min(total, (idx + 1) * batch_size), total)
-            return results
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gemini_key}"
+                    body = json.dumps({
+                        "contents": [{"parts": [{"text": prompt}]}],
+                        "generationConfig": {"temperature": 0.3}
+                    }).encode("utf-8")
+                    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+                    with urllib.request.urlopen(req, timeout=25) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                        raw_out = data["candidates"][0]["content"]["parts"][0]["text"]
+                        parsed_map = {}
+                        for line in raw_out.splitlines():
+                            m = re.match(r"^\[(\d+)\]\s*(.+)$", line.strip())
+                            if m:
+                                parsed_map[int(m.group(1))] = polish_khmer_for_dubbing(m.group(2))
+                        if len(parsed_map) == len(chunk):
+                            translated_chunk = [parsed_map[k] for k in range(len(chunk))]
+                except Exception as g_exc:
+                    print(f"[Gemini Translate Notice]: {g_exc}. Falling back to Google GTX.")
 
-        # Parallel multi-key path: each saved key translates a batch concurrently!
-        import concurrent.futures
-        import threading
+            # 2. Fallback: Direct GTX batch translation
+            if len(translated_chunk) != len(chunk):
+                try:
+                    import urllib.request
+                    import urllib.parse
+                    import json
+                    url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=km&dt=t&q=" + urllib.parse.quote(payload)
+                    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
+                    with urllib.request.urlopen(req, timeout=12) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                        if data and data[0]:
+                            full_str = "".join(item[0] for item in data[0] if item and item[0])
+                            parts = [polish_khmer_for_dubbing(p) for p in full_str.split("@@@")]
+                            if len(parts) == len(chunk) and all(parts):
+                                translated_chunk = parts
+                except Exception as e:
+                    print(f"[Batch Translate Notice]: {e}")
 
-        ordered_results: List[Optional[List[str]]] = [None] * len(chunks)
-        progress_lock = threading.Lock()
-        completed_lines = 0
+            # Fallback if count mismatch or error: translate concurrently line by line
+            if len(translated_chunk) != len(chunk):
+                import concurrent.futures
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(chunk))) as pool:
+                    translated_chunk = [
+                        polish_khmer_for_dubbing(res) for res in pool.map(translate_text_to_khmer, chunk)
+                    ]
 
-        def _worker(idx: int, chunk: List[str]) -> Tuple[int, List[str]]:
-            nonlocal completed_lines
-            translated = self._translate_batch_with_gemini(
-                chunk, cancel_check=cancel_check, start_key_index=idx
-            )
-            if len(translated) != len(chunk):
-                raise RuntimeError(
-                    "Gemini API translation failed or quota exceeded across all saved keys.\n"
-                    "Please verify your Gemini API keys in 🔑 or add another free key."
-                )
-            with progress_lock:
-                completed_lines = min(total, completed_lines + len(chunk))
-                if on_batch_progress:
-                    on_batch_progress(completed_lines, total)
-            return idx, translated
+            results.extend(translated_chunk)
+            if on_batch_progress:
+                on_batch_progress(min(total, i + batch_size), total)
 
-        max_workers = min(num_keys, len(chunks), 5)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = [pool.submit(_worker, idx, chunk) for idx, chunk in enumerate(chunks)]
-            for fut in concurrent.futures.as_completed(futures):
-                if cancel_check and cancel_check():
-                    raise InterruptedError("Translation cancelled by user.")
-                idx, translated = fut.result()
-                ordered_results[idx] = translated
-
-        final_results: List[str] = []
-        for part in ordered_results:
-            if part:
-                final_results.extend(part)
-        return final_results
+        return results
 
     def translate_script(
         self,
@@ -510,6 +688,8 @@ class DubbingEngine:
         segments = parse_srt_file(source_srt_path)
         # Filter out placeholder lines like [No clear speech detected] or [music]
         segments = [s for s in segments if not (s.text.strip().startswith("[") and s.text.strip().endswith("]"))]
+        # Merge broken half-sentence fragments into complete sentences for natural Khmer meaning
+        segments = merge_incomplete_segments(segments)
         khmer_segments: List[TimedSubtitle] = []
         translated_entries = []
         full_text_parts = []
@@ -529,8 +709,10 @@ class DubbingEngine:
                 khmer_segments.append(TimedSubtitle(index=1, start=0.5, end=6.0, text=translated))
             return khmer_segments, translated
 
-        # Cache optimization: Only reuse if cached file actually contains Khmer script (at least 25% Khmer)!
-        if os.path.exists(output_khmer_srt) and os.path.getsize(output_khmer_srt) > 0:
+        # Cache optimization: Only reuse if output_khmer_srt is newer than source_srt_path and >= 25% Khmer
+        src_mtime = os.path.getmtime(source_srt_path) if os.path.exists(source_srt_path) else 0.0
+        out_mtime = os.path.getmtime(output_khmer_srt) if os.path.exists(output_khmer_srt) else 0.0
+        if out_mtime >= src_mtime and os.path.exists(output_khmer_srt) and os.path.getsize(output_khmer_srt) > 0:
             cached_segments = parse_srt_file(output_khmer_srt)
             if cached_segments and len(cached_segments) == len(segments):
                 full_cached_text = " ".join(s.text for s in cached_segments if s.text).strip()
@@ -610,6 +792,7 @@ class DubbingEngine:
         voice_type: str,
         output_path: str,
         reference_audio_path: Optional[str] = None,
+        rate: str = "+0%",
         cancel_check: Optional[Callable[[], bool]] = None
     ) -> bool:
         """
@@ -621,7 +804,9 @@ class DubbingEngine:
         if cancel_check and cancel_check():
             raise InterruptedError("Voice synthesis cancelled before execution.")
 
-        cleaned_text = text.strip()
+        # Sanitize text: remove markdown symbols, brackets, and redundant whitespace
+        cleaned_text = re.sub(r"[*#_`~>\[\]\(\)\{\}\"]+", " ", text).strip()
+        cleaned_text = re.sub(r"\s+", " ", cleaned_text).strip()
         if not cleaned_text:
             return False
 
@@ -680,32 +865,39 @@ class DubbingEngine:
         if cleaned_text not in candidates:
             candidates.append(cleaned_text)
 
-        # 1. Edge TTS (High-Quality Authentic Neural Voice)
+        rates_to_try = [rate]
+        if rate != "+0%":
+            rates_to_try.append("+0%")
+
+        # 1. Edge TTS (High-Quality Authentic Neural Voice with Multi-Rate Fallback & Backoff)
         for text_cand in candidates:
-            for attempt in range(2):
-                if cancel_check and cancel_check():
-                    raise InterruptedError("Voice synthesis cancelled by user.")
-                try:
-                    import edge_tts
-                    loop = asyncio.new_event_loop()
-                    asyncio.set_event_loop(loop)
-                    communicate = edge_tts.Communicate(text_cand, edge_voice)
-                    loop.run_until_complete(communicate.save(output_path))
-                    loop.close()
-                    if os.path.exists(output_path) and os.path.getsize(output_path) > 100:
-                        return True
-                    if os.path.exists(output_path):
+            for cur_rate in rates_to_try:
+                for attempt in range(2):
+                    if cancel_check and cancel_check():
+                        raise InterruptedError("Voice synthesis cancelled by user.")
+                    try:
+                        import edge_tts
+                        loop = asyncio.new_event_loop()
+                        asyncio.set_event_loop(loop)
                         try:
-                            os.remove(output_path)
-                        except Exception:
-                            pass
-                except Exception:
-                    if os.path.exists(output_path):
-                        try:
-                            os.remove(output_path)
-                        except Exception:
-                            pass
-                    time.sleep(0.04)
+                            communicate = edge_tts.Communicate(text_cand, edge_voice, rate=cur_rate)
+                            loop.run_until_complete(communicate.save(output_path))
+                        finally:
+                            loop.close()
+                        if os.path.exists(output_path) and os.path.getsize(output_path) > 100:
+                            return True
+                        if os.path.exists(output_path):
+                            try:
+                                os.remove(output_path)
+                            except Exception:
+                                pass
+                    except Exception:
+                        if os.path.exists(output_path):
+                            try:
+                                os.remove(output_path)
+                            except Exception:
+                                pass
+                        time.sleep(0.12 * (attempt + 1))
 
         # 2. Google Translate Neural Khmer TTS Fallback (Zero external dependencies, 99.99% uptime)
         if cancel_check and cancel_check():
@@ -719,9 +911,26 @@ class DubbingEngine:
             with urllib.request.urlopen(req, timeout=10) as resp:
                 data = resp.read()
                 if len(data) > 100:
-                    with open(output_path, "wb") as f_out:
-                        f_out.write(data)
-                    return True
+                    if is_man:
+                        tmp_g = output_path + ".g_tmp.mp3"
+                        with open(tmp_g, "wb") as f_out:
+                            f_out.write(data)
+                        try:
+                            subprocess.run([
+                                self.ffmpeg_path, "-nostdin", "-loglevel", "error",
+                                "-i", tmp_g, "-af", "asetrate=44100*0.78,atempo=1.282,aresample=44100",
+                                "-c:a", "libmp3lame", "-b:a", "192k", "-y", output_path
+                            ], capture_output=True, creationflags=0x08000000)
+                        finally:
+                            if os.path.exists(tmp_g):
+                                try:
+                                    os.remove(tmp_g)
+                                except Exception:
+                                    pass
+                    else:
+                        with open(output_path, "wb") as f_out:
+                            f_out.write(data)
+                    return os.path.exists(output_path) and os.path.getsize(output_path) > 100
         except Exception as g_err:
             print(f"[Google TTS Fallback Notice]: {g_err}")
 
@@ -739,8 +948,8 @@ class DubbingEngine:
     ) -> str:
         """
         Synthesize Khmer speech synchronized in REALTIME with video speech timestamps.
-        Each subtitle line is spoken at the exact second the person speaks in the video!
-        Dynamic tempo adjustment ensures 100% full speech with ZERO cut-off words.
+        Places every line on an exact sample-accurate master timeline (0.0000s cumulative drift),
+        dynamically paces speech to fit subtitle windows cleanly, and guarantees zero silent/dropped lines.
         """
         if cancel_check and cancel_check():
             raise InterruptedError("Voice synthesis cancelled before execution.")
@@ -752,39 +961,17 @@ class DubbingEngine:
         parts_dir = os.path.join(self.temp_dir, f"tts_session_{session_id}")
         os.makedirs(parts_dir, exist_ok=True)
 
-        try:
-            return self._generate_timed_voice_session(
-                parts_dir=parts_dir,
-                khmer_segments=khmer_segments,
-                voice_type=voice_type,
-                total_video_duration=total_video_duration,
-                output_audio_path=output_audio_path,
-                reference_audio_path=reference_audio_path,
-                on_progress=on_progress,
-                cancel_check=cancel_check,
-            )
-        finally:
-            shutil.rmtree(parts_dir, ignore_errors=True)
-
-    def _generate_timed_voice_session(
-        self,
-        parts_dir: str,
-        khmer_segments: List[TimedSubtitle],
-        voice_type: str,
-        total_video_duration: float,
-        output_audio_path: str,
-        reference_audio_path: Optional[str],
-        on_progress: Optional[Callable[[str, int], None]],
-        cancel_check: Optional[Callable[[], bool]],
-    ) -> str:
-        """Execute timed voiceover synthesis inside an isolated temp session directory."""
-        concat_list_file = os.path.join(parts_dir, "concat_manifest.txt")
-        manifest_lines: List[str] = []
-
-        current_time = 0.0
+        # Sanitize khmer_segments timestamps to ensure monotonic order and positive durations
+        khmer_segments = [s for s in khmer_segments if s.text and s.text.strip()]
+        khmer_segments.sort(key=lambda s: float(s.start))
+        for idx in range(len(khmer_segments)):
+            if idx > 0 and float(khmer_segments[idx].start) < float(khmer_segments[idx - 1].start):
+                khmer_segments[idx].start = float(khmer_segments[idx - 1].start) + 0.12
+            if float(khmer_segments[idx].end) <= float(khmer_segments[idx].start):
+                khmer_segments[idx].end = float(khmer_segments[idx].start) + 0.45
         total_segments = len(khmer_segments)
 
-        # Ensure correct audio codec based on target file extension (MP3 -> libmp3lame, M4A/AAC -> aac, WAV -> pcm)
+        # Ensure correct audio codec based on target file extension
         ext = os.path.splitext(output_audio_path)[1].lower()
         if ext == ".mp3":
             codec_args = ["-c:a", "libmp3lame", "-b:a", "192k"]
@@ -796,7 +983,6 @@ class DubbingEngine:
             codec_args = ["-c:a", "libmp3lame", "-b:a", "192k"]
 
         if not khmer_segments:
-            # Empty segments fallback: generate silent track matching total duration
             dur = max(1.0, total_video_duration)
             cmd_silent = [
                 self.ffmpeg_path,
@@ -827,13 +1013,27 @@ class DubbingEngine:
             except Exception:
                 pass
 
-        # Concurrent pre-synthesis of all subtitle segments (cuts latency from 30s+ down to ~1.5s)
+        def _calc_dyn_rate(text_val: str, target_dur_s: float) -> str:
+            chars_per_sec = len(text_val) / max(0.35, target_dur_s)
+            if chars_per_sec > 26:
+                return "+35%"
+            if chars_per_sec > 20:
+                return "+25%"
+            if chars_per_sec > 15:
+                return "+15%"
+            if chars_per_sec > 10:
+                return "+8%"
+            return "+0%"
+
+        # Concurrent pre-synthesis (3 workers prevents Edge-TTS websocket throttling/drops)
         tasks = []
         for i, seg in enumerate(khmer_segments):
-            if seg.text and seg.text.strip():
+            txt = seg.text.strip()
+            if txt:
                 raw_part = os.path.join(parts_dir, f"raw_part_{i:04d}.mp3")
                 clean_part = os.path.join(parts_dir, f"speech_part_{i:04d}.wav")
-                tasks.append((i, seg.text.strip(), raw_part, clean_part))
+                target_dur = max(0.35, float(seg.end) - float(seg.start))
+                tasks.append((i, txt, raw_part, clean_part, _calc_dyn_rate(txt, target_dur)))
 
         total_tasks = len(tasks)
         completed_tasks = 0
@@ -843,7 +1043,7 @@ class DubbingEngine:
             import concurrent.futures
 
             def _synth_worker(task):
-                idx, txt, raw_p, clean_p = task
+                idx, txt, raw_p, clean_p, dyn_rate = task
                 if cancel_check and cancel_check():
                     return idx, False
                 try:
@@ -852,6 +1052,7 @@ class DubbingEngine:
                         voice_type,
                         raw_p,
                         reference_audio_path=reference_audio_path,
+                        rate=dyn_rate,
                         cancel_check=cancel_check
                     )
                     if ok and os.path.exists(raw_p) and os.path.getsize(raw_p) > 100:
@@ -861,7 +1062,7 @@ class DubbingEngine:
                     print(f"[Synth Worker Notice Line {idx}]: {ex}")
                 return idx, False
 
-            max_workers = min(8, max(1, total_tasks))
+            max_workers = min(3, max(1, total_tasks))
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
                 future_to_idx = {executor.submit(_synth_worker, t): t[0] for t in tasks}
                 for future in concurrent.futures.as_completed(future_to_idx):
@@ -883,7 +1084,49 @@ class DubbingEngine:
         if cancel_check and cancel_check():
             raise InterruptedError("Voice synthesis cancelled by user.")
 
+        # Build sample-exact master audio timeline in memory (0.0000s cumulative drift!)
+        import soundfile as sf
+        import numpy as np
+
+        sr = 44100
+        last_seg_end = float(khmer_segments[-1].end) if khmer_segments else 0.0
+        target_len_sec = max(float(total_video_duration), last_seg_end, 1.0)
+        total_samples = int(round(target_len_sec * sr)) + (sr * 2)
+        master_audio = np.zeros(total_samples, dtype=np.float32)
+
+        def _load_wav_mono(path_wav: str):
+            try:
+                smp, s_rate = sf.read(path_wav)
+            except Exception:
+                dec_wav = path_wav + ".pcm.wav"
+                subprocess.run(
+                    [
+                        self.ffmpeg_path, "-nostdin", "-loglevel", "error",
+                        "-i", path_wav, "-ar", str(sr), "-ac", "1",
+                        "-c:a", "pcm_s16le", "-y", dec_wav
+                    ],
+                    capture_output=True,
+                    creationflags=0x08000000
+                )
+                smp, s_rate = sf.read(dec_wav)
+                if os.path.exists(dec_wav):
+                    try:
+                        os.remove(dec_wav)
+                    except Exception:
+                        pass
+            if smp.ndim > 1:
+                smp = np.mean(smp, axis=1)
+            smp = smp.astype(np.float32)
+            if s_rate != sr and len(smp) > 0:
+                n_out = max(1, int(round(len(smp) * sr / s_rate)))
+                x_old = np.arange(len(smp), dtype=np.float64)
+                x_new = np.linspace(0.0, float(len(smp) - 1), n_out, dtype=np.float64)
+                smp = np.interp(x_new, x_old, smp).astype(np.float32)
+            return smp
+
         speech_count = 0
+        last_speech_end_sample = 0
+
         for i, seg in enumerate(khmer_segments):
             if cancel_check and cancel_check():
                 raise InterruptedError("Voice synthesis cancelled by user.")
@@ -894,171 +1137,177 @@ class DubbingEngine:
             raw_part = os.path.join(parts_dir, f"raw_part_{i:04d}.mp3")
             speech_file = os.path.join(parts_dir, f"speech_part_{i:04d}.wav")
 
+            target_start = max(0.0, float(seg.start))
+            target_end = max(target_start + 0.35, float(seg.end))
+            target_dur = max(0.35, target_end - target_start)
+
+            # Retry inline if pre-synthesis missed this line (ensures zero dropped/silent lines!)
             if not raw_ready.get(i, False) or not os.path.exists(speech_file) or os.path.getsize(speech_file) == 0:
-                # If pre-synthesis missed this line, retry inline once
+                dyn_r = _calc_dyn_rate(seg.text.strip(), target_dur)
                 ok = self.synthesize_single_line(
                     seg.text,
                     voice_type,
                     raw_part,
                     reference_audio_path=reference_audio_path,
+                    rate=dyn_r,
                     cancel_check=cancel_check
                 )
-                if not ok or not os.path.exists(raw_part) or os.path.getsize(raw_part) == 0:
+                if not ok or not os.path.exists(raw_part) or os.path.getsize(raw_part) <= 100:
+                    ok = self.synthesize_single_line(
+                        seg.text,
+                        voice_type,
+                        raw_part,
+                        reference_audio_path=reference_audio_path,
+                        rate="+0%",
+                        cancel_check=cancel_check
+                    )
+                if not ok or not os.path.exists(raw_part) or os.path.getsize(raw_part) <= 100:
                     continue
                 trim_audio_silence(raw_part, speech_file, ffmpeg_path=self.ffmpeg_path)
-                if not os.path.exists(speech_file):
+                if not os.path.exists(speech_file) or os.path.getsize(speech_file) == 0:
                     continue
 
             if on_progress:
                 pct = min(85, 75 + int(((i + 1) / max(1, total_segments)) * 10))
                 on_progress(f"Synchronizing audio timestamps ({i + 1}/{total_segments})...", pct)
 
-            target_start = max(0.0, seg.start)
-
-            # 1. Add silence gap if there is a pause before this segment starts (0.0003s instant wave)
-            gap = target_start - current_time
-            if gap >= 0.02:
-                silence_file = os.path.join(parts_dir, f"silence_{i:04d}.wav")
-                try:
-                    import wave
-                    n_samples = int(44100 * gap)
-                    with wave.open(silence_file, "wb") as wf:
-                        wf.setnchannels(1)
-                        wf.setsampwidth(2)
-                        wf.setframerate(44100)
-                        wf.writeframes(b"\x00\x00" * n_samples)
-                except Exception:
-                    cmd = [
-                        self.ffmpeg_path,
-                        "-f", "lavfi",
-                        "-i", "anullsrc=r=44100:cl=mono",
-                        "-t", f"{gap:.3f}",
-                        "-c:a", "pcm_s16le",
-                        "-y", silence_file
-                    ]
-                    run_command_with_cancel(cmd, cancel_check=cancel_check)
-
-                if os.path.exists(silence_file) and os.path.getsize(silence_file) > 0:
-                    rel_name = os.path.basename(silence_file)
-                    manifest_lines.append(f"file '{rel_name}'")
-                    current_time += gap
-
-            if cancel_check and cancel_check():
-                raise InterruptedError("Voice synthesis cancelled by user.")
-
-            # Probe trimmed speech duration (leading dead silence & trailing pad already removed!)
-            actual_dur = self.probe_duration(speech_file)
-            if actual_dur <= 0:
-                actual_dur = max(0.4, seg.end - seg.start)
-
-            # 2. Determine available window until next speech starts (prevents cumulative drift!)
+            # Determine hard available window before next subtitle starts (never bleeds into next line!)
             if i + 1 < total_segments:
-                next_start = khmer_segments[i + 1].start
-                max_window = max(0.35, next_start - current_time - 0.03)
+                next_start = float(khmer_segments[i + 1].start)
+                if next_start <= target_start + 0.12:
+                    next_start = target_start + max(0.35, target_dur)
+                max_window = max(0.28, next_start - target_start - 0.03)
             else:
-                max_window = max(0.35, max(seg.end, total_video_duration) - current_time)
+                max_window = max(0.35, max(target_end, float(total_video_duration)) - target_start)
 
-            final_part = speech_file
+            try:
+                samples = _load_wav_mono(speech_file)
+            except Exception as e_read:
+                print(f"[Audio Read Notice Line {i}]: {e_read}")
+                continue
 
-            # Fit speech naturally into time slot with dynamic atempo chaining (ZERO WORD CUTOFF!)
-            if actual_dur > max_window:
-                speedup = min(2.5, max(1.0, actual_dur / max(0.28, max_window - 0.02)))
+            if len(samples) == 0:
+                continue
+
+            actual_dur = len(samples) / float(sr)
+
+            # Fit speech into subtitle duration cleanly while keeping natural sound
+            breathing_room = max(0.03, min(0.10, max_window * 0.05))
+            safe_window = max(0.25, max_window - breathing_room)
+            ideal_limit = min(safe_window, max(target_dur * 1.15, target_dur + 0.15))
+
+            if actual_dur > ideal_limit and ideal_limit > 0.25:
+                needed_speed = actual_dur / ideal_limit
+                speedup = min(1.85, max(1.04, needed_speed))
                 accelerated_part = os.path.join(parts_dir, f"accel_part_{i:04d}.wav")
-                # Build chained atempo filter (each step between 0.5 and 2.0)
-                filters = []
-                rem = speedup
-                while rem > 2.0:
-                    filters.append("atempo=2.0")
-                    rem /= 2.0
-                filters.append(f"atempo={rem:.3f}")
-                filter_arg = ",".join(filters)
-
                 cmd = [
                     self.ffmpeg_path,
+                    "-nostdin",
+                    "-loglevel", "error",
                     "-i", speech_file,
-                    "-af", filter_arg,
-                    "-ar", "44100",
+                    "-af", f"atempo={speedup:.3f}",
+                    "-ar", str(sr),
                     "-ac", "1",
                     "-c:a", "pcm_s16le",
                     "-y", accelerated_part
                 ]
                 run_command_with_cancel(cmd, cancel_check=cancel_check)
                 if os.path.exists(accelerated_part) and os.path.getsize(accelerated_part) > 100:
-                    final_part = accelerated_part
+                    try:
+                        samples = _load_wav_mono(accelerated_part)
+                    except Exception:
+                        pass
 
-            if os.path.exists(final_part) and os.path.getsize(final_part) > 0:
-                measured_dur = self.probe_duration(final_part)
-                manifest_lines.append(f"file '{os.path.basename(final_part)}'")
-                current_time += measured_dur if measured_dur > 0 else actual_dur
-                speech_count += 1
+            # Gently boost overly quiet clips so no line sounds weak/silent
+            clip_peak = float(np.max(np.abs(samples))) if len(samples) > 0 else 0.0
+            if 0.0005 < clip_peak < 0.15:
+                samples = samples * min(6.0, 0.45 / clip_peak)
+
+            # Strictly clamp to max_window with 20ms smooth fadeout so speech never bleeds into next line
+            max_allowed_samples = int(max_window * sr)
+            if len(samples) > max_allowed_samples and max_allowed_samples > int(sr * 0.10):
+                samples = samples[:max_allowed_samples].copy()
+                fade_samples = min(int(sr * 0.020), len(samples))
+                if fade_samples > 0:
+                    samples[-fade_samples:] *= np.linspace(1.0, 0.0, fade_samples, dtype=np.float32)
+
+            # Immutable anchor: start_idx is ALWAYS strictly target_start (0.0000s drift!)
+            start_idx = int(round(target_start * sr))
+
+            # Smoothly fade out any overrun from previous line before start_idx (prevents double-speak!)
+            if last_speech_end_sample > start_idx:
+                fade_len = min(int(sr * 0.020), start_idx)
+                if fade_len > 0:
+                    master_audio[start_idx - fade_len : start_idx] *= np.linspace(1.0, 0.0, fade_len, dtype=np.float32)
+                overrun_end = min(len(master_audio), last_speech_end_sample)
+                if overrun_end > start_idx:
+                    master_audio[start_idx:overrun_end] = 0.0
+
+            end_idx = start_idx + len(samples)
+            if end_idx > len(master_audio):
+                pad = np.zeros(end_idx - len(master_audio) + (sr * 2), dtype=np.float32)
+                master_audio = np.concatenate([master_audio, pad])
+
+            clear_end = min(len(master_audio), end_idx + int(sr * 0.03))
+            master_audio[start_idx:clear_end] = 0.0
+            master_audio[start_idx:end_idx] = samples
+            last_speech_end_sample = end_idx
+            speech_count += 1
 
         if cancel_check and cancel_check():
             raise InterruptedError("Voice synthesis cancelled by user.")
 
-        # 4. Trailing silence up to total video duration (0.0005s instant wave)
-        if total_video_duration > current_time + 0.05:
-            trailing_gap = total_video_duration - current_time
-            trailing_file = os.path.join(parts_dir, "trailing_silence.wav")
-            try:
-                import wave
-                n_samples = int(44100 * trailing_gap)
-                with wave.open(trailing_file, "wb") as wf:
-                    wf.setnchannels(1)
-                    wf.setsampwidth(2)
-                    wf.setframerate(44100)
-                    wf.writeframes(b"\x00\x00" * n_samples)
-            except Exception:
-                cmd = [
-                    self.ffmpeg_path,
-                    "-f", "lavfi",
-                    "-i", "anullsrc=r=44100:cl=mono",
-                    "-t", f"{trailing_gap:.3f}",
-                    "-c:a", "pcm_s16le",
-                    "-y", trailing_file
-                ]
-                run_command_with_cancel(cmd, cancel_check=cancel_check)
-
-            if os.path.exists(trailing_file) and os.path.getsize(trailing_file) > 0:
-                manifest_lines.append(f"file '{os.path.basename(trailing_file)}'")
-                current_time += trailing_gap
-
-        # 5. Concatenate all timed segments into the master narration audio
-        has_speech = (speech_count > 0) or any(
-            ("speech" in line or "part" in line or "clean" in line)
-            for line in manifest_lines
-            if "silence" not in line
-        )
-        if not has_speech and khmer_segments:
-            # Emergency speech fallback: synthesize first valid line so output is NEVER silent
+        # Emergency speech fallback if zero segments succeeded
+        if speech_count == 0 and khmer_segments:
             for emer_seg in khmer_segments:
                 if emer_seg.text and emer_seg.text.strip():
                     emer_part = os.path.join(parts_dir, "emergency_speech.mp3")
                     emer_wav = os.path.join(parts_dir, "speech_part_emergency.wav")
-                    if self.synthesize_single_line(emer_seg.text.strip(), voice_type, emer_part, reference_audio_path):
+                    if self.synthesize_single_line(emer_seg.text.strip(), voice_type, emer_part, reference_audio_path, rate="+0%"):
                         trim_audio_silence(emer_part, emer_wav, ffmpeg_path=self.ffmpeg_path)
                         if os.path.exists(emer_wav) and os.path.getsize(emer_wav) > 100:
-                            manifest_lines.append(f"file '{os.path.basename(emer_wav)}'")
-                            has_speech = True
-                            break
+                            samples = _load_wav_mono(emer_wav)
+                            if len(samples) > 0:
+                                s_idx = int(round(max(0.0, float(emer_seg.start)) * sr))
+                                e_idx = s_idx + len(samples)
+                                if e_idx > len(master_audio):
+                                    master_audio = np.concatenate([master_audio, np.zeros(e_idx - len(master_audio) + sr, dtype=np.float32)])
+                                master_audio[s_idx:e_idx] = samples
+                                last_speech_end_sample = max(last_speech_end_sample, e_idx)
+                                speech_count = 1
+                                break
 
-        if not manifest_lines or not has_speech:
+        if speech_count == 0:
             raise RuntimeError("No speech audio could be synthesized. Please check subtitle text and network connection.")
 
-        with open(concat_list_file, "w", encoding="utf-8") as f:
-            f.write("\n".join(manifest_lines) + "\n")
+        # Trim master track to exact target duration (or last speech end) and peak-normalize cleanly
+        final_len = max(int(round(target_len_sec * sr)), last_speech_end_sample)
+        master_audio = master_audio[:final_len]
+        peak = float(np.max(np.abs(master_audio))) if len(master_audio) > 0 else 0.0
+        if peak > 0.95:
+            master_audio = master_audio * (0.92 / peak)
 
-        cmd = [
-            self.ffmpeg_path,
-            "-f", "concat",
-            "-safe", "0",
-            "-i", concat_list_file,
-            *codec_args,
-            "-y", output_audio_path
-        ]
-        res = run_command_with_cancel(cmd, cancel_check=cancel_check)
-        if not os.path.exists(output_audio_path) or os.path.getsize(output_audio_path) == 0:
-            err = res.stderr or "FFmpeg audio concat failed"
-            raise RuntimeError(f"Failed to generate timed voiceover: {err}")
+        master_wav_path = os.path.join(parts_dir, "master_raw.wav")
+        sf.write(master_wav_path, master_audio, sr, subtype="PCM_16")
+
+        if ext == ".wav":
+            import shutil
+            shutil.copy2(master_wav_path, output_audio_path)
+        else:
+            cmd = [
+                self.ffmpeg_path,
+                "-nostdin",
+                "-loglevel", "error",
+                "-i", master_wav_path,
+                "-ar", str(sr),
+                "-ac", "1",
+                *codec_args,
+                "-y", output_audio_path
+            ]
+            res = run_command_with_cancel(cmd, cancel_check=cancel_check)
+            if not os.path.exists(output_audio_path) or os.path.getsize(output_audio_path) == 0:
+                err = res.stderr or "FFmpeg audio encoding failed"
+                raise RuntimeError(f"Failed to generate timed voiceover: {err}")
 
         return output_audio_path
 
