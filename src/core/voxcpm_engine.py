@@ -410,24 +410,6 @@ class VoxCPMEngine:
                             pass
                     time.sleep(0.04)
 
-        # 1b. Fallback: Google Translate Khmer TTS if Edge TTS fails
-        if not os.path.exists(temp_base) or os.path.getsize(temp_base) <= 100:
-            if cancel_check and cancel_check():
-                raise InterruptedError("Voice synthesis cancelled by user.")
-            try:
-                import urllib.request
-                import urllib.parse
-                q = urllib.parse.quote(cleaned)
-                url = f"https://translate.google.com/translate_tts?ie=UTF-8&q={q}&tl=km&client=tw-ob"
-                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
-                with urllib.request.urlopen(req, timeout=10) as resp:
-                    data = resp.read()
-                    if len(data) > 100:
-                        with open(temp_base, "wb") as f_out:
-                            f_out.write(data)
-            except Exception as g_err:
-                print(f"[Google TTS Notice in Clone]: {g_err}")
-
         if not os.path.exists(temp_base) or os.path.getsize(temp_base) <= 100:
             return False
 

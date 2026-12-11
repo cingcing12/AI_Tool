@@ -1,0 +1,1306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Video Translate & Subtitle Studio</title>
+<style>
+  :root {
+    --font-sans: "SF Pro Display", "Segoe UI", "Noto Sans Khmer", "Khmer OS Siemreap", sans-serif;
+    --glass-bg: rgba(255, 255, 255, 0.54);
+    --glass-bg-strong: rgba(255, 255, 255, 0.72);
+    --glass-rim: rgba(255, 255, 255, 0.85);
+    --glass-shadow: 0 16px 40px rgba(15, 23, 42, 0.08), inset 0 1.5px 1px rgba(255, 255, 255, 0.95);
+    --spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+    --smooth: cubic-bezier(0.22, 1, 0.36, 1);
+    --text-main: #0f172a;
+    --text-sub: #475569;
+  }
+
+  * {
+    box-sizing: border-box;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button, button:focus, button:focus-visible,
+  input, input:focus, input:focus-visible {
+    outline: none;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    font-family: var(--font-sans);
+    color: var(--text-main);
+    background: #e8f3ff;
+  }
+
+  /* Animated Opal Aurora Mesh Backdrop (makes Liquid Glass genuinely refract!) */
+  .aurora-bg {
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    overflow: hidden;
+    background: linear-gradient(135deg, #eaf4ff 0%, #f3e8ff 48%, #e0f2fe 100%);
+  }
+
+  .blob {
+    position: absolute;
+    border-radius: 50%;
+    filter: blur(70px);
+    opacity: 0.75;
+    animation: floatBlob 18s ease-in-out infinite alternate;
+  }
+  .blob-1 {
+    width: 420px; height: 420px;
+    top: -110px; left: -80px;
+    background: radial-gradient(circle, #7dd3fc, #38bdf8 60%, transparent);
+  }
+  .blob-2 {
+    width: 380px; height: 380px;
+    bottom: -120px; right: -60px;
+    background: radial-gradient(circle, #c4b5fd, #818cf8 60%, transparent);
+    animation-delay: -6s;
+  }
+  .blob-3 {
+    width: 300px; height: 300px;
+    top: 35%; left: 45%;
+    background: radial-gradient(circle, #a5f3fc, #67e8f9 60%, transparent);
+    animation-delay: -11s;
+  }
+
+  @keyframes floatBlob {
+    0%   { transform: translate(0px, 0px) scale(1); }
+    100% { transform: translate(35px, -25px) scale(1.08); }
+  }
+
+  /* Main App Shell */
+  .app-shell {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100%;
+    border: none;
+    border-radius: 0;
+    overflow: hidden;
+  }
+
+  /* Custom Seamless Title Bar (Blends directly into Aurora Liquid Backdrop) */
+  .title-bar {
+    height: 42px;
+    padding: 0 14px 0 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: transparent;
+    border-bottom: none;
+    flex-shrink: 0;
+  }
+
+  .title-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--text-main);
+    letter-spacing: -0.01em;
+    flex: 1;
+    height: 100%;
+  }
+
+  .title-pill-icon {
+    width: 22px;
+    height: 22px;
+    border-radius: 7px;
+    display: grid;
+    place-items: center;
+    background: linear-gradient(135deg, #38bdf8, #6366f1);
+    color: #fff;
+    font-size: 12px;
+    box-shadow: 0 4px 10px rgba(56, 189, 248, 0.35), inset 0 1px 1px rgba(255,255,255,0.6);
+  }
+
+  .win-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .win-btn {
+    width: 30px;
+    height: 26px;
+    border: 1px solid rgba(255, 255, 255, 0.65);
+    border-radius: 9px;
+    background: rgba(255, 255, 255, 0.45);
+    color: #334155;
+    font-size: 12px;
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    transition: transform 0.28s var(--spring), background 0.2s ease, color 0.2s ease;
+  }
+  .win-btn:hover {
+    background: rgba(255, 255, 255, 0.85);
+    transform: scale(1.06);
+  }
+  .win-btn:active {
+    transform: scale(0.92);
+  }
+  .win-btn.close:hover {
+    background: rgba(239, 68, 68, 0.9);
+    color: #fff;
+    border-color: rgba(239, 68, 68, 0.5);
+  }
+
+  /* Main 2-Column Workspace */
+  .workspace {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    gap: 14px;
+    padding: 14px;
+  }
+
+  /* Liquid Glass Card */
+  .glass-card {
+    background: var(--glass-bg);
+    backdrop-filter: blur(28px) saturate(190%);
+    -webkit-backdrop-filter: blur(28px) saturate(190%);
+    border: 1px solid var(--glass-rim);
+    border-radius: 24px;
+    box-shadow: var(--glass-shadow);
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+    overflow: hidden;
+  }
+
+  .glass-card::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 45%;
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.42) 0%, rgba(255, 255, 255, 0) 100%);
+    pointer-events: none;
+  }
+
+  .left-card {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .right-card {
+    width: 246px;
+    flex-shrink: 0;
+  }
+
+  .card-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 10px;
+    position: relative;
+    z-index: 2;
+  }
+
+  .card-title {
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--text-main);
+  }
+
+  /* Video Player Container */
+  .player-shell {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+    z-index: 2;
+    border-radius: 18px;
+    background: transparent;
+    overflow: hidden;
+  }
+
+  .video-stage {
+    flex: 1;
+    min-height: 0;
+    position: relative;
+    margin: 0;
+    border-radius: 18px;
+    background: radial-gradient(circle at center, rgba(224, 242, 254, 0.45), rgba(241, 245, 249, 0.35));
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    cursor: pointer;
+  }
+
+  .video-stage.has-video {
+    background: transparent;
+  }
+
+  video {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    border-radius: 18px;
+    display: none;
+  }
+  .video-stage.has-video video {
+    display: block;
+  }
+
+  /* Center Glass Play Orb */
+  .center-play-orb {
+    position: absolute;
+    width: 68px;
+    height: 68px;
+    border-radius: 50%;
+    border: 1.5px solid rgba(255, 255, 255, 0.9);
+    background: rgba(255, 255, 255, 0.68);
+    backdrop-filter: blur(20px) saturate(180%);
+    -webkit-backdrop-filter: blur(20px) saturate(180%);
+    box-shadow: 0 12px 30px rgba(14, 165, 233, 0.25), inset 0 2px 2px rgba(255,255,255,0.95);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    color: #0284c7;
+    cursor: pointer;
+    transition: transform 0.35s var(--spring), opacity 0.22s ease;
+    z-index: 4;
+  }
+  .center-play-orb svg {
+    width: 28px;
+    height: 28px;
+    fill: currentColor;
+    display: block;
+  }
+  .center-play-orb .icon-play { transform: translateX(1px); }
+  .center-play-orb .icon-pause { display: none; }
+  .video-stage.is-playing .center-play-orb .icon-play { display: none; }
+  .video-stage.is-playing .center-play-orb .icon-pause { display: block; }
+
+  .center-play-orb:hover {
+    transform: scale(1.08);
+  }
+  .center-play-orb:active {
+    transform: scale(0.92);
+  }
+  .video-stage.is-playing .center-play-orb {
+    opacity: 0;
+    pointer-events: none;
+    transform: scale(0.85);
+  }
+  .player-shell:hover .video-stage.is-playing .center-play-orb {
+    opacity: 1;
+    pointer-events: auto;
+    transform: scale(1);
+  }
+
+  /* Apple Liquid Glass Double-Tap Seek Feedback */
+  .seek-badge {
+    position: absolute;
+    top: 50%;
+    transform: translateY(-50%) scale(0.82);
+    width: 72px;
+    height: 72px;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.28);
+    backdrop-filter: blur(22px) saturate(190%);
+    -webkit-backdrop-filter: blur(22px) saturate(190%);
+    border: 1px solid rgba(255, 255, 255, 0.68);
+    box-shadow: 0 12px 30px rgba(15, 23, 42, 0.22), inset 0 1.5px 1px rgba(255, 255, 255, 0.85);
+    color: #ffffff;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    text-shadow: 0 1px 4px rgba(15, 23, 42, 0.45);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s ease, transform 0.34s var(--spring);
+    z-index: 5;
+  }
+  .seek-badge svg {
+    width: 22px;
+    height: 22px;
+    stroke: #ffffff;
+    fill: none;
+    stroke-width: 2.1;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    filter: drop-shadow(0 1px 3px rgba(15, 23, 42, 0.35));
+  }
+  .seek-badge.left { left: 14%; }
+  .seek-badge.right { right: 14%; }
+  .seek-badge.show {
+    opacity: 1;
+    transform: translateY(-50%) scale(1);
+  }
+
+  /* YouTube-style Khmer CC Subtitle Overlay */
+  .cc-overlay {
+    position: absolute;
+    bottom: 18px;
+    left: 50%;
+    transform: translateX(-50%);
+    max-width: 88%;
+    padding: 6px 14px;
+    border-radius: 12px;
+    background: rgba(15, 23, 42, 0.72);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    color: #ffffff;
+    font-family: "Noto Sans Khmer", "Khmer OS Siemreap", "Leelawadee UI", var(--font-sans);
+    font-size: 16px;
+    line-height: 1.5;
+    text-align: center;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.7);
+    pointer-events: none;
+    display: none;
+    z-index: 6;
+    transition: bottom 0.28s var(--smooth);
+  }
+  .player-shell:hover .cc-overlay,
+  .player-shell:not(.is-playing) .cc-overlay {
+    bottom: 78px;
+  }
+
+  /* Floating Liquid Glass Player Controls Bar (Auto-hide when not hovered) */
+  .player-controls {
+    position: absolute;
+    left: 12px;
+    right: 12px;
+    bottom: 12px;
+    z-index: 8;
+    padding: 8px 12px 9px;
+    border-radius: 18px;
+    background: rgba(255, 255, 255, 0.28);
+    backdrop-filter: blur(24px) saturate(190%);
+    -webkit-backdrop-filter: blur(24px) saturate(190%);
+    border: 1px solid rgba(255, 255, 255, 0.62);
+    box-shadow: 0 10px 26px rgba(15, 23, 42, 0.18), inset 0 1px 1px rgba(255, 255, 255, 0.75);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    opacity: 0;
+    transform: translateY(10px);
+    pointer-events: none;
+    transition: opacity 0.26s ease, transform 0.34s var(--spring);
+  }
+  .player-shell:hover .player-controls,
+  .player-shell.scrubbing .player-controls,
+  .player-shell:not(.is-playing) .player-controls {
+    opacity: 1;
+    transform: translateY(0);
+    pointer-events: auto;
+  }
+
+  .scrubber {
+    width: 100%;
+    padding: 7px 0;
+    cursor: pointer;
+    touch-action: none;
+    display: flex;
+    align-items: center;
+  }
+  .scrubber-track {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.35);
+    position: relative;
+    transition: height 0.18s ease;
+  }
+  .scrubber:hover .scrubber-track,
+  .player-shell.scrubbing .scrubber-track {
+    height: 8px;
+  }
+  .scrubber-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #0ea5e9, #38bdf8);
+    position: relative;
+    pointer-events: none;
+  }
+  .scrubber-thumb {
+    position: absolute;
+    right: -7px;
+    top: 50%;
+    transform: translateY(-50%) scale(1);
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: #fff;
+    border: 2px solid #0284c7;
+    box-shadow: 0 2px 6px rgba(2, 132, 199, 0.45);
+    transition: transform 0.2s var(--spring);
+    pointer-events: none;
+  }
+  .scrubber:hover .scrubber-thumb,
+  .player-shell.scrubbing .scrubber-thumb {
+    transform: translateY(-50%) scale(1.2);
+  }
+
+  .ctrl-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .ctrl-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .icon-pill {
+    height: 28px;
+    min-width: 30px;
+    padding: 0 8px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.85);
+    background: rgba(255, 255, 255, 0.55);
+    color: var(--text-main);
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: transform 0.28s var(--spring), background 0.2s ease;
+  }
+  .icon-pill:hover {
+    background: rgba(255, 255, 255, 0.9);
+    transform: scale(1.05);
+  }
+  .icon-pill:active {
+    transform: scale(0.92);
+  }
+  .icon-pill.active {
+    background: linear-gradient(135deg, #0ea5e9, #0284c7);
+    color: #fff;
+    border-color: rgba(255, 255, 255, 0.6);
+  }
+
+  .vol-slider {
+    width: 72px;
+    accent-color: #0ea5e9;
+    cursor: pointer;
+    outline: none;
+  }
+
+  .time-lbl {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-sub);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Liquid Glass Control Buttons (Right Column) */
+  .controls-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    flex: 1;
+    position: relative;
+    z-index: 2;
+  }
+
+  .glass-btn {
+    position: relative;
+    overflow: hidden;
+    height: 42px;
+    border-radius: 16px;
+    border: 1px solid rgba(255, 255, 255, 0.62);
+    color: #ffffff;
+    font-family: var(--font-sans);
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    box-shadow: 0 8px 20px rgba(15, 23, 42, 0.12), inset 0 1.5px 1px rgba(255, 255, 255, 0.55);
+    transition: transform 0.36s var(--spring), filter 0.22s ease, box-shadow 0.28s ease;
+  }
+  /* Glossy curved iPhone refraction highlight */
+  .glass-btn::after {
+    content: "";
+    position: absolute;
+    inset: 1px 2px auto 2px;
+    height: 48%;
+    border-radius: 14px 14px 30px 30px;
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.42) 0%, rgba(255, 255, 255, 0.04) 100%);
+    pointer-events: none;
+  }
+  .glass-btn:hover:not(:disabled) {
+    transform: translateY(-1px) scale(1.02);
+    filter: brightness(1.06);
+    box-shadow: 0 12px 26px rgba(15, 23, 42, 0.16), inset 0 1.5px 1.5px rgba(255, 255, 255, 0.7);
+  }
+  .glass-btn:active:not(:disabled) {
+    transform: scale(0.95);
+    filter: brightness(0.96);
+  }
+  .glass-btn:disabled {
+    opacity: 0.48;
+    cursor: not-allowed;
+    filter: grayscale(0.4);
+  }
+
+  .btn-blue   { background: linear-gradient(135deg, rgba(14, 165, 233, 0.92), rgba(2, 132, 199, 0.96)); }
+  .btn-indigo { background: linear-gradient(135deg, rgba(99, 102, 241, 0.92), rgba(79, 70, 229, 0.96)); }
+  .btn-orange { background: linear-gradient(135deg, rgba(249, 115, 22, 0.92), rgba(234, 88, 12, 0.96)); }
+  .btn-pink   { background: linear-gradient(135deg, rgba(236, 72, 153, 0.92), rgba(219, 39, 119, 0.96)); }
+  .btn-purple { background: linear-gradient(135deg, rgba(139, 92, 246, 0.92), rgba(109, 40, 217, 0.96)); }
+  .btn-amber  { background: linear-gradient(135deg, rgba(245, 158, 11, 0.92), rgba(217, 119, 6, 0.96)); height: 38px; }
+  .btn-green  { background: linear-gradient(135deg, rgba(16, 185, 129, 0.94), rgba(5, 150, 105, 0.98)); margin-top: auto; height: 44px; }
+  .btn-red    { background: linear-gradient(135deg, rgba(239, 68, 68, 0.94), rgba(220, 38, 38, 0.98)); margin-top: auto; height: 44px; }
+
+  .key-btn {
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.78);
+    background: rgba(226, 232, 240, 0.75);
+    color: #0f172a;
+    font-size: 13px;
+    cursor: pointer;
+    box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.8);
+    transition: transform 0.3s var(--spring), background 0.2s ease;
+  }
+  .key-btn.has-keys {
+    background: linear-gradient(135deg, rgba(20, 184, 166, 0.92), rgba(13, 148, 136, 0.96));
+    color: #fff;
+  }
+  .key-btn:hover { transform: scale(1.06); }
+  .key-btn:active { transform: scale(0.92); }
+
+  /* Bottom Liquid Progress Bar */
+  .bottom-bar {
+    padding: 0 16px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .status-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+  }
+
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 12px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.48);
+    backdrop-filter: blur(18px) saturate(180%);
+    -webkit-backdrop-filter: blur(18px) saturate(180%);
+    border: 1px solid rgba(255, 255, 255, 0.85);
+    box-shadow: 0 4px 14px rgba(15, 23, 42, 0.05), inset 0 1px 1px rgba(255, 255, 255, 0.9);
+    max-width: 100%;
+  }
+
+  .status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: #10b981;
+    box-shadow: 0 0 8px rgba(16, 185, 129, 0.6);
+    transition: background 0.25s ease, box-shadow 0.25s ease;
+  }
+  .status-dot.working {
+    background: #0ea5e9;
+    box-shadow: 0 0 10px rgba(14, 165, 233, 0.75);
+    animation: pulseDot 1.3s ease-in-out infinite;
+  }
+  .status-dot.error {
+    background: #ef4444;
+    box-shadow: 0 0 8px rgba(239, 68, 68, 0.65);
+  }
+  @keyframes pulseDot {
+    0%, 100% { transform: scale(1); opacity: 1; }
+    50% { transform: scale(1.32); opacity: 0.65; }
+  }
+
+  .status-text {
+    color: #0f172a;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .percent-text {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #0284c7;
+    font-variant-numeric: tabular-nums;
+    padding-left: 8px;
+    border-left: 1px solid rgba(15, 23, 42, 0.14);
+    flex-shrink: 0;
+  }
+
+  .progress-track {
+    height: 14px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.56);
+    backdrop-filter: blur(16px);
+    border: 1px solid rgba(255, 255, 255, 0.85);
+    box-shadow: inset 0 1px 3px rgba(15, 23, 42, 0.08);
+    overflow: hidden;
+    padding: 2px;
+  }
+
+  .progress-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #0ea5e9, #38bdf8, #10b981);
+    box-shadow: 0 0 12px rgba(14, 165, 233, 0.45), inset 0 1px 1px rgba(255,255,255,0.7);
+    transition: width 0.35s var(--smooth);
+  }
+
+  /* Liquid Glass Modals */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    background: rgba(15, 23, 42, 0.24);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    opacity: 0;
+    transition: opacity 0.22s ease;
+  }
+  .modal-backdrop.open {
+    display: flex;
+    opacity: 1;
+  }
+
+  .modal-card {
+    width: 440px;
+    max-width: 90%;
+    background: rgba(255, 255, 255, 0.78);
+    backdrop-filter: blur(34px) saturate(200%);
+    -webkit-backdrop-filter: blur(34px) saturate(200%);
+    border: 1.5px solid rgba(255, 255, 255, 0.92);
+    border-radius: 26px;
+    padding: 20px;
+    box-shadow: 0 24px 60px rgba(15, 23, 42, 0.22), inset 0 1.5px 1px rgba(255,255,255,0.95);
+    transform: scale(0.94);
+    transition: transform 0.32s var(--spring);
+  }
+  .modal-backdrop.open .modal-card {
+    transform: scale(1);
+  }
+
+  .modal-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 10px;
+  }
+  .modal-title {
+    font-size: 16px;
+    font-weight: 700;
+  }
+
+  .field-label {
+    font-size: 12px;
+    font-weight: 700;
+    color: #1e293b;
+    margin: 10px 0 4px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+
+  textarea.glass-input {
+    width: 100%;
+    height: 76px;
+    border-radius: 14px;
+    border: 1px solid rgba(148, 163, 184, 0.38);
+    background: rgba(255, 255, 255, 0.78);
+    padding: 8px 10px;
+    font-family: Consolas, monospace;
+    font-size: 12px;
+    color: #0f172a;
+    resize: none;
+    outline: none;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  textarea.glass-input:focus {
+    border-color: #0ea5e9;
+    box-shadow: 0 0 0 3px rgba(14, 165, 233, 0.18);
+  }
+
+  .modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 14px;
+  }
+
+  .mini-btn {
+    padding: 7px 14px;
+    border-radius: 12px;
+    border: 1px solid rgba(255, 255, 255, 0.8);
+    background: rgba(226, 232, 240, 0.8);
+    color: #0f172a;
+    font-size: 12.5px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: transform 0.28s var(--spring);
+  }
+  .mini-btn:hover { transform: scale(1.04); }
+  .mini-btn:active { transform: scale(0.94); }
+  .mini-btn.primary {
+    background: linear-gradient(135deg, #0ea5e9, #0284c7);
+    color: #fff;
+  }
+  .mini-btn.purple {
+    background: linear-gradient(135deg, #8b5cf6, #6d28d9);
+    color: #fff;
+  }
+
+  /* Dynamic Island Toast */
+  .toast {
+    position: fixed;
+    top: 52px;
+    left: 50%;
+    transform: translateX(-50%) translateY(-16px) scale(0.92);
+    z-index: 80;
+    padding: 9px 18px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.82);
+    backdrop-filter: blur(20px);
+    color: #fff;
+    font-size: 12.5px;
+    font-weight: 600;
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    box-shadow: 0 12px 30px rgba(15, 23, 42, 0.25);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.25s ease, transform 0.35s var(--spring);
+  }
+  .toast.show {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0) scale(1);
+  }
+</style>
+</head>
+<body>
+  <div class="aurora-bg">
+    <div class="blob blob-1"></div>
+    <div class="blob blob-2"></div>
+    <div class="blob blob-3"></div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <div class="app-shell">
+    <!-- Custom Liquid Glass Title Bar -->
+    <div class="title-bar">
+      <div class="title-left pywebview-drag-region" ondblclick="apiCall('toggle_maximize')">
+        <div class="title-pill-icon">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"/></svg>
+        </div>
+        <span>Video Translate &amp; Subtitle Studio</span>
+      </div>
+      <div class="win-controls">
+        <button class="win-btn" title="Minimize" onclick="apiCall('minimize_window')">—</button>
+        <button class="win-btn" id="btnMax" title="Maximize" onclick="toggleMax()">☐</button>
+        <button class="win-btn close" title="Close" onclick="apiCall('close_window')">✕</button>
+      </div>
+    </div>
+
+    <!-- Main 2-Column Workspace -->
+    <div class="workspace">
+      <!-- Left Column: Video Preview -->
+      <div class="glass-card left-card">
+        <div class="card-header">
+          <div class="card-title">Video Preview</div>
+        </div>
+
+        <div class="player-shell">
+          <div class="video-stage" id="videoStage" onclick="onStageClick(event)" ondblclick="onStageDblClick(event)">
+            <video id="videoEl" playsinline></video>
+            <button class="center-play-orb" id="centerPlayBtn" onclick="event.stopPropagation(); togglePlay()">
+              <svg class="icon-play" viewBox="0 0 20 20" aria-hidden="true"><path d="M5.5 3.5L16.5 10L5.5 16.5Z"/></svg>
+              <svg class="icon-pause" viewBox="0 0 20 20" aria-hidden="true"><rect x="4.5" y="3.5" width="4" height="13" rx="1.4"/><rect x="11.5" y="3.5" width="4" height="13" rx="1.4"/></svg>
+            </button>
+            <div class="seek-badge left" id="seekLeft">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/>
+                <path d="M3 3v5h5"/>
+              </svg>
+              <span>-10s</span>
+            </div>
+            <div class="seek-badge right" id="seekRight">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-3-6.7L21 8"/>
+                <path d="M21 3v5h-5"/>
+              </svg>
+              <span>+10s</span>
+            </div>
+            <div class="cc-overlay" id="ccOverlay"></div>
+          </div>
+
+          <div class="player-controls" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()">
+            <div class="scrubber" id="scrubber">
+              <div class="scrubber-track" id="scrubberTrack">
+                <div class="scrubber-fill" id="scrubberFill">
+                  <div class="scrubber-thumb"></div>
+                </div>
+              </div>
+            </div>
+            <div class="ctrl-row">
+              <div class="ctrl-left">
+                <button class="icon-pill" id="btnPlay" onclick="togglePlay()" aria-label="Play or Pause">
+                  <svg id="btnPlaySvg" width="13" height="13" viewBox="0 0 20 20" fill="currentColor"><path d="M5.5 3.5L16.5 10L5.5 16.5Z"/></svg>
+                </button>
+                <button class="icon-pill" id="btnMute" onclick="toggleMute()" aria-label="Mute or Unmute">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+                </button>
+                <input type="range" class="vol-slider" id="volSlider" min="0" max="1" step="0.02" value="1" oninput="setVolume(this.value)" />
+                <span class="time-lbl" id="timeLbl">0:00 / 0:00</span>
+              </div>
+              <div>
+                <button class="icon-pill active" id="btnCC" onclick="toggleCC()">CC</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right Column: Controls -->
+      <div class="glass-card right-card">
+        <div class="card-header">
+          <div class="card-title">Controls</div>
+          <button class="key-btn" id="btnApiKeys" title="API Keys (Groq & Gemini)" onclick="openApiModal()" aria-label="API Keys">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="display:block"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
+          </button>
+        </div>
+
+        <div class="controls-stack">
+          <button class="glass-btn btn-blue" id="btnLoad" onclick="apiCall('load_video')">Load Video</button>
+          <button class="glass-btn btn-indigo" id="btnBrowse" onclick="apiCall('browse_output_folder')">Save To</button>
+          <button class="glass-btn btn-orange" id="btnVoice" onclick="apiCall('toggle_voice')">Voice: Man</button>
+          <button class="glass-btn btn-amber" id="btnClear" onclick="apiCall('clear_video_cache')">Clear Cache</button>
+          <button class="glass-btn btn-green" id="btnStart" onclick="apiCall('toggle_start_stop')">Start Dubbing</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bottom Progress Bar -->
+    <div class="bottom-bar">
+      <div class="status-row">
+        <div class="status-pill">
+          <span class="status-dot" id="statusDot"></span>
+          <span class="status-text" id="statusText">Ready</span>
+          <span class="percent-text" id="percentText">0%</span>
+        </div>
+      </div>
+      <div class="progress-track">
+        <div class="progress-fill" id="progressFill"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- API Keys Modal -->
+  <div class="modal-backdrop" id="apiModal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div class="modal-title">API Keys (Groq &amp; Gemini)</div>
+        <button class="win-btn close" onclick="closeApiModal()">✕</button>
+      </div>
+      <div style="font-size:12px; color:#475569; margin-bottom:6px;">
+        One key per line or comma-separated. Stored locally in <code>.api_keys.json</code>.
+      </div>
+      <div class="field-label">
+        <span>Groq Keys — Transcript (whisper-large-v3-turbo)</span>
+      </div>
+      <textarea class="glass-input" id="groqInput" placeholder="gsk_..."></textarea>
+
+      <div class="field-label">
+        <span>Gemini Keys — Translate (gemini-2.5-flash)</span>
+      </div>
+      <textarea class="glass-input" id="geminiInput" placeholder="AIza... / AQ..."></textarea>
+
+      <div class="modal-actions">
+        <button class="mini-btn" onclick="clearApiKeys()">Clear</button>
+        <button class="mini-btn" onclick="closeApiModal()">Cancel</button>
+        <button class="mini-btn primary" onclick="saveApiKeys()">Save Keys</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Voice Clone Source Modal -->
+  <div class="modal-backdrop" id="cloneModal">
+    <div class="modal-card" style="width:370px;">
+      <div class="modal-header">
+        <div class="modal-title">Voice Clone Source</div>
+        <button class="win-btn close" onclick="resolveCloneChoice(null)">✕</button>
+      </div>
+      <div style="font-size:13.5px; font-weight:700; margin-bottom:6px;">Use voice from the loaded video?</div>
+      <div style="font-size:12.5px; color:#475569; line-height:1.5;">
+        • <b>Yes</b>: Use video's own voice<br/>
+        • <b>No</b>: Choose a custom audio/video file
+      </div>
+      <div class="modal-actions">
+        <button class="mini-btn" onclick="resolveCloneChoice(false)">No</button>
+        <button class="mini-btn purple" onclick="resolveCloneChoice(true)">Yes</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+  const videoEl = document.getElementById("videoEl");
+  const playerShell = document.querySelector(".player-shell");
+  const videoStage = document.getElementById("videoStage");
+  const btnPlay = document.getElementById("btnPlay");
+  const btnMute = document.getElementById("btnMute");
+  const volSlider = document.getElementById("volSlider");
+  const timeLbl = document.getElementById("timeLbl");
+  const scrubberFill = document.getElementById("scrubberFill");
+  const ccOverlay = document.getElementById("ccOverlay");
+  const btnCC = document.getElementById("btnCC");
+
+  let ccEnabled = true;
+  let subtitles = []; // [{start, end, text}]
+  let isMaximized = false;
+
+  function apiCall(name, ...args) {
+    if (window.pywebview && window.pywebview.api && window.pywebview.api[name]) {
+      return window.pywebview.api[name](...args);
+    }
+  }
+
+  function showToast(msg) {
+    const t = document.getElementById("toast");
+    t.textContent = msg;
+    t.classList.add("show");
+    clearTimeout(t._timer);
+    t._timer = setTimeout(() => t.classList.remove("show"), 3200);
+  }
+
+  async function toggleMax() {
+    isMaximized = await apiCall("toggle_maximize");
+    document.getElementById("btnMax").textContent = isMaximized ? "❐" : "☐";
+  }
+
+  function fmtTime(sec) {
+    if (!isFinite(sec) || sec < 0) return "0:00";
+    const m = Math.floor(sec / 60);
+    const s = Math.floor(sec % 60);
+    return m + ":" + String(s).padStart(2, "0");
+  }
+
+  const PLAY_SVG = '<svg width="13" height="13" viewBox="0 0 20 20" fill="currentColor"><path d="M5.5 3.5L16.5 10L5.5 16.5Z"/></svg>';
+  const PAUSE_SVG = '<svg width="13" height="13" viewBox="0 0 20 20" fill="currentColor"><rect x="4.5" y="3.5" width="4" height="13" rx="1.4"/><rect x="11.5" y="3.5" width="4" height="13" rx="1.4"/></svg>';
+
+  function setPlayUI(isPlaying) {
+    videoStage.classList.toggle("is-playing", isPlaying);
+    playerShell.classList.toggle("is-playing", isPlaying);
+    btnPlay.innerHTML = isPlaying ? PAUSE_SVG : PLAY_SVG;
+  }
+
+  function setVideoSource(url) {
+    videoStage.classList.add("has-video");
+    setPlayUI(false);
+    videoEl.src = url;
+    videoEl.load();
+  }
+
+  function stopVideoPlayback() {
+    videoEl.pause();
+    setPlayUI(false);
+  }
+
+  function togglePlay() {
+    if (!videoEl.src) return;
+    if (videoEl.paused) {
+      videoEl.play();
+    } else {
+      videoEl.pause();
+    }
+  }
+
+  let clickTimer = null;
+  function onStageClick(e) {
+    if (!videoEl.src) return;
+    clearTimeout(clickTimer);
+    clickTimer = setTimeout(() => {
+      togglePlay();
+    }, 220);
+  }
+
+  function onStageDblClick(e) {
+    clearTimeout(clickTimer);
+    if (!videoEl.src) return;
+    const rect = videoStage.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    if (x < rect.width / 2) {
+      videoEl.currentTime = Math.max(0, videoEl.currentTime - 10);
+      flashBadge("seekLeft");
+    } else {
+      videoEl.currentTime = Math.min(videoEl.duration || 0, videoEl.currentTime + 10);
+      flashBadge("seekRight");
+    }
+  }
+
+  function flashBadge(id) {
+    const el = document.getElementById(id);
+    el.classList.add("show");
+    clearTimeout(el._t);
+    el._t = setTimeout(() => el.classList.remove("show"), 650);
+  }
+
+  const scrubberEl = document.getElementById("scrubber");
+  const scrubberTrackEl = document.getElementById("scrubberTrack");
+  let isScrubbing = false;
+
+  function applyScrubClientX(clientX) {
+    if (!videoEl.duration || !isFinite(videoEl.duration)) return;
+    const rect = scrubberTrackEl.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const targetTime = ratio * videoEl.duration;
+    videoEl.currentTime = targetTime;
+    scrubberFill.style.width = (ratio * 100) + "%";
+    timeLbl.textContent = fmtTime(targetTime) + " / " + fmtTime(videoEl.duration);
+    updateSubtitleDisplay();
+  }
+
+  scrubberEl.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    isScrubbing = true;
+    playerShell.classList.add("scrubbing");
+    try { scrubberEl.setPointerCapture(e.pointerId); } catch (_) {}
+    applyScrubClientX(e.clientX);
+  });
+
+  scrubberEl.addEventListener("pointermove", (e) => {
+    if (!isScrubbing) return;
+    e.preventDefault();
+    applyScrubClientX(e.clientX);
+  });
+
+  function endScrub(e) {
+    if (!isScrubbing) return;
+    isScrubbing = false;
+    playerShell.classList.remove("scrubbing");
+    try { scrubberEl.releasePointerCapture(e.pointerId); } catch (_) {}
+  }
+
+  scrubberEl.addEventListener("pointerup", endScrub);
+  scrubberEl.addEventListener("pointercancel", endScrub);
+
+  const VOL_ON_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>';
+  const VOL_OFF_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>';
+
+  function toggleMute() {
+    videoEl.muted = !videoEl.muted;
+    btnMute.innerHTML = videoEl.muted ? VOL_OFF_SVG : VOL_ON_SVG;
+  }
+
+  function setVolume(v) {
+    videoEl.volume = Number(v);
+    videoEl.muted = Number(v) === 0;
+    btnMute.innerHTML = videoEl.muted ? VOL_OFF_SVG : VOL_ON_SVG;
+  }
+
+  function toggleCC() {
+    ccEnabled = !ccEnabled;
+    btnCC.classList.toggle("active", ccEnabled);
+    updateSubtitleDisplay();
+  }
+
+  function setSubtitles(list) {
+    subtitles = Array.isArray(list) ? list : [];
+    updateSubtitleDisplay();
+  }
+
+  function clearSubtitles() {
+    subtitles = [];
+    ccOverlay.style.display = "none";
+    ccOverlay.textContent = "";
+  }
+
+  function updateSubtitleDisplay() {
+    if (!ccEnabled || !subtitles.length) {
+      ccOverlay.style.display = "none";
+      return;
+    }
+    const t = videoEl.currentTime || 0;
+    const cue = subtitles.find(s => t >= s.start && t <= s.end);
+    if (cue && cue.text) {
+      ccOverlay.textContent = cue.text;
+      ccOverlay.style.display = "block";
+    } else {
+      ccOverlay.style.display = "none";
+    }
+  }
+
+  videoEl.addEventListener("play", () => setPlayUI(true));
+  videoEl.addEventListener("pause", () => setPlayUI(false));
+  videoEl.addEventListener("timeupdate", () => {
+    const cur = videoEl.currentTime || 0;
+    const dur = videoEl.duration || 0;
+    timeLbl.textContent = fmtTime(cur) + " / " + fmtTime(dur);
+    scrubberFill.style.width = dur > 0 ? ((cur / dur) * 100) + "%" : "0%";
+    updateSubtitleDisplay();
+  });
+  videoEl.addEventListener("loadedmetadata", () => {
+    timeLbl.textContent = "0:00 / " + fmtTime(videoEl.duration || 0);
+  });
+
+  /* Python -> JS UI Updaters */
+  function setStatus(msg) {
+    const clean = String(msg || "").replace(/^[\u{1F300}-\u{1FAFF}\u2600-\u27BF\s]+/u, "").trim() || "Ready";
+    document.getElementById("statusText").textContent = clean;
+    const dot = document.getElementById("statusDot");
+    dot.classList.remove("working", "error");
+    const lower = clean.toLowerCase();
+    if (lower.includes("error") || lower.includes("fail")) {
+      dot.classList.add("error");
+    } else if (
+      lower.includes("...") ||
+      lower.includes("step ") ||
+      lower.includes("transcrib") ||
+      lower.includes("translat") ||
+      lower.includes("generat") ||
+      lower.includes("merg") ||
+      lower.includes("starting") ||
+      lower.includes("cancell")
+    ) {
+      dot.classList.add("working");
+    }
+  }
+
+  function setProgress(pct) {
+    const p = Math.max(0, Math.min(100, Math.round(pct)));
+    document.getElementById("percentText").textContent = p + "%";
+    document.getElementById("progressFill").style.width = p + "%";
+  }
+
+  function setBrowseText(text) {
+    document.getElementById("btnBrowse").textContent = text;
+  }
+
+  function setVoiceUI(voiceType) {
+    const btn = document.getElementById("btnVoice");
+    btn.classList.remove("btn-orange", "btn-pink", "btn-purple");
+    if (voiceType === "Woman") {
+      btn.textContent = "Voice: Woman";
+      btn.classList.add("btn-pink");
+    } else if (voiceType === "Clone") {
+      btn.textContent = "Voice: Clone (VoxCPM 2)";
+      btn.classList.add("btn-purple");
+    } else {
+      btn.textContent = "Voice: Man";
+      btn.classList.add("btn-orange");
+    }
+  }
+
+  function setProcessingState(isProcessing) {
+    document.getElementById("btnLoad").disabled = isProcessing;
+    document.getElementById("btnBrowse").disabled = isProcessing;
+    document.getElementById("btnVoice").disabled = isProcessing;
+    document.getElementById("btnClear").disabled = isProcessing;
+    const startBtn = document.getElementById("btnStart");
+    startBtn.classList.remove("btn-green", "btn-red");
+    if (isProcessing) {
+      startBtn.textContent = "Stop Processing";
+      startBtn.classList.add("btn-red");
+    } else {
+      startBtn.textContent = "Start Dubbing";
+      startBtn.classList.add("btn-green");
+    }
+  }
+
+  function setApiKeyBadge(hasKeys) {
+    document.getElementById("btnApiKeys").classList.toggle("has-keys", !!hasKeys);
+  }
+
+  /* API Keys Modal */
+  async function openApiModal() {
+    const data = await apiCall("get_api_keys");
+    if (data) {
+      document.getElementById("groqInput").value = (data.groq || []).join("\n");
+      document.getElementById("geminiInput").value = (data.gemini || []).join("\n");
+    }
+    document.getElementById("apiModal").classList.add("open");
+  }
+  function closeApiModal() {
+    document.getElementById("apiModal").classList.remove("open");
+  }
+  async function saveApiKeys() {
+    const groq = document.getElementById("groqInput").value;
+    const gemini = document.getElementById("geminiInput").value;
+    const res = await apiCall("save_api_keys", groq, gemini);
+    closeApiModal();
+    if (res && res.summary) showToast("API Keys Saved: " + res.summary);
+  }
+  async function clearApiKeys() {
+    document.getElementById("groqInput").value = "";
+    document.getElementById("geminiInput").value = "";
+    await apiCall("save_api_keys", "", "");
+    showToast("All API Keys Cleared");
+  }
+
+  /* Voice Clone Modal */
+  function openCloneModal() {
+    document.getElementById("cloneModal").classList.add("open");
+  }
+  function resolveCloneChoice(choice) {
+    document.getElementById("cloneModal").classList.remove("open");
+    apiCall("handle_clone_choice", choice);
+  }
+
+  /* Init badge on webview ready */
+  window.addEventListener("pywebviewready", async () => {
+    const state = await apiCall("get_initial_state");
+    if (state) {
+      setApiKeyBadge(state.has_keys);
+      setVoiceUI(state.voice_type);
+    }
+  });
+</script>
+</body>
+</html>

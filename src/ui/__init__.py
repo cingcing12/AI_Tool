@@ -1,10 +1,7 @@
-from .widgets import draw_rounded_rect, RoundedCard, RoundedButton, RoundedProgressBar
-from .player_view import YouTubePlayerView
+"""UI package for Video Translate & Subtitle Studio (Apple Liquid Glass PyWebView UI)."""
 
-__all__ = [
-    "draw_rounded_rect",
-    "RoundedCard",
-    "RoundedButton",
-    "RoundedProgressBar",
-    "YouTubePlayerView"
-]
+import os
+
+LIQUID_GLASS_HTML = os.path.join(os.path.dirname(os.path.abspath(__file__)), "liquid_glass.html")
+
+__all__ = ["LIQUID_GLASS_HTML"]

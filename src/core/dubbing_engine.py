@@ -155,74 +155,19 @@ def polish_khmer_for_dubbing(text: str) -> str:
     for src, dst in replacements:
         cleaned = cleaned.replace(src, dst)
 
-    # Remove stray non-Khmer/noise tokens (Arabic/Burmese/Latin words) so Edge-TTS never chokes or switches voice
+    # Remove stray non-Khmer/noise tokens (Thai/Lao/Chinese/Japanese/Korean/Arabic/Burmese/Cyrillic/Latin)
     if re.search(r"[\u1780-\u17ff]", cleaned):
-        cleaned = re.sub(r"[\u0600-\u06ff\u1000-\u109f\ufffd]+", "", cleaned)
+        cleaned = re.sub(
+            r"[\u0400-\u04ff\u0600-\u06ff\u0e00-\u0eff\u1000-\u109f\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\ufffd]+",
+            "",
+            cleaned,
+        )
         if re.search(r"[A-Za-z]", cleaned):
             cleaned = re.sub(r"\b[A-Za-z0-9_]+\b", "", cleaned)
         cleaned = re.sub(r"\s+", " ", cleaned).strip()
         cleaned = re.sub(r"\s+([។ៗ៖?!.,])", r"\1", cleaned)
 
     return cleaned.strip() or text.strip()
-
-
-def translate_text_to_khmer(text: str) -> str:
-    """
-    Robust multi-provider translation to Khmer.
-    1. Direct Google Translate GTX Engine (Zero rate-limit, high-speed, 100% Khmer accuracy).
-    2. Falls back to googletrans (session-authenticated Google Translate).
-    3. Falls back to deep_translator GoogleTranslator.
-    4. Falls back to MyMemoryTranslator.
-    """
-    cleaned = text.strip()
-    if not cleaned:
-        return ""
-
-    # Provider 1: Direct Google Translate Engine (GTX - High-Performance, Zero Rate-Limit)
-    try:
-        import urllib.request
-        import urllib.parse
-        import json
-        url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=km&dt=t&q=" + urllib.parse.quote(cleaned)
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            if data and data[0]:
-                res = "".join(item[0] for item in data[0] if item and item[0]).strip()
-                if res:
-                    return res
-    except Exception as exc:
-        print(f"[Direct GTX Translate Notice]: {exc}")
-
-    # Provider 2: googletrans
-    try:
-        from googletrans import Translator
-        t = Translator()
-        res = t.translate(cleaned, dest="km")
-        if res and res.text and res.text.strip():
-            return res.text.strip()
-    except Exception:
-        pass
-
-    # Provider 3: deep_translator GoogleTranslator
-    try:
-        from deep_translator import GoogleTranslator
-        res = GoogleTranslator(source="auto", target="km").translate(cleaned)
-        if res and res.strip():
-            return res.strip()
-    except Exception:
-        pass
-
-    # Provider 4: MyMemoryTranslator
-    try:
-        from deep_translator import MyMemoryTranslator
-        res = MyMemoryTranslator(source="en-US", target="km-KH").translate(cleaned)
-        if res and res.strip():
-            return res.strip()
-    except Exception:
-        pass
-
-    return cleaned
 
 
 def run_command_with_cancel(cmd: List[str], cancel_check: Optional[Callable[[], bool]] = None) -> subprocess.CompletedProcess:
@@ -496,9 +441,13 @@ class DubbingEngine:
             ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-flash-lite-latest", "gemini-flash-latest"),
         )
         prompt = (
-            "You are a professional video dubbing translator. "
-            "Translate each subtitle line in the JSON array below into natural, clear spoken Khmer "
-            "suitable for voiceover dubbing. Preserve the exact number of items and order.\n"
+            "You are a professional Cambodian Khmer video dubbing translator. "
+            "Translate each subtitle line in the JSON array below into natural, clear spoken Khmer (ភាសាខ្មែរ) "
+            "suitable for voiceover dubbing.\n"
+            "STRICT RULES:\n"
+            "1. Use 100% pure Khmer script ONLY. NEVER include Thai, Chinese, English, or any other foreign characters.\n"
+            "2. Transliterate foreign names/terms into Khmer script.\n"
+            "3. Preserve the exact number of items and order.\n"
             'Return ONLY valid JSON matching: {"translations": ["...", ...]}\n\n'
             f"Input lines ({len(chunk)} items):\n"
             f"{json.dumps(chunk, ensure_ascii=False)}"
@@ -582,99 +531,72 @@ class DubbingEngine:
         if total == 0:
             return []
 
-        # Resolve Gemini API key from environment or .env file
-        gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
-        if not gemini_key:
-            env_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), ".env")
-            if os.path.exists(env_path):
-                try:
-                    with open(env_path, "r", encoding="utf-8") as f_env:
-                        for line in f_env:
-                            if line.strip().startswith("GEMINI_API_KEY="):
-                                gemini_key = line.split("=", 1)[1].strip().strip('"').strip("'")
-                                break
-                except Exception:
-                    pass
+        chunks = [texts[i : i + batch_size] for i in range(0, total, batch_size)]
+        num_keys = max(1, len(self.api_key_manager.get_gemini_keys()))
 
-        for i in range(0, total, batch_size):
-            if cancel_check and cancel_check():
-                raise InterruptedError("Translation cancelled by user.")
-            chunk = texts[i : i + batch_size]
-            payload = delimiter.join(chunk)
-            translated_chunk: List[str] = []
-
-            # 1. Primary: Gemini 2.5 Flash (Natural Cambodian Khmer Dubbing Translation)
-            if gemini_key:
-                try:
-                    import urllib.request
-                    import json
-                    numbered = "\n".join(f"[{idx}] {t}" for idx, t in enumerate(chunk))
-                    prompt = (
-                        "You are an expert Cambodian Khmer movie dubbing translator.\n"
-                        "Translate each numbered line below into natural, spoken, easy-to-understand Khmer (ភាសាខ្មែរ) for voiceover dubbing.\n"
-                        "Rules:\n"
-                        "1. Keep the exact [index] prefix at the start of each line.\n"
-                        "2. Use 100% Khmer script (transliterate foreign names into Khmer phonetics, NO English/Latin/Chinese characters).\n"
-                        "3. Translate for natural spoken meaning and story context, not word-for-word.\n"
-                        "4. Output ONLY the translated numbered lines, nothing else.\n\n"
-                        f"{numbered}"
+        # Sequential fast path for 1 chunk or 1 key
+        if len(chunks) == 1 or num_keys == 1:
+            results: List[str] = []
+            for idx, chunk in enumerate(chunks):
+                if cancel_check and cancel_check():
+                    raise InterruptedError("Translation cancelled by user.")
+                translated_chunk = self._translate_batch_with_gemini(
+                    chunk, cancel_check=cancel_check, start_key_index=idx
+                )
+                if len(translated_chunk) != len(chunk):
+                    raise RuntimeError(
+                        "Gemini API translation failed or quota exceeded across all saved keys.\n"
+                        "Please verify your Gemini API keys in 🔑 or add another free key."
                     )
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gemini_key}"
-                    body = json.dumps({
-                        "contents": [{"parts": [{"text": prompt}]}],
-                        "generationConfig": {"temperature": 0.3}
-                    }).encode("utf-8")
-                    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
-                    with urllib.request.urlopen(req, timeout=25) as resp:
-                        data = json.loads(resp.read().decode("utf-8"))
-                        raw_out = data["candidates"][0]["content"]["parts"][0]["text"]
-                        parsed_map = {}
-                        for line in raw_out.splitlines():
-                            m = re.match(r"^\[(\d+)\]\s*(.+)$", line.strip())
-                            if m:
-                                parsed_map[int(m.group(1))] = polish_khmer_for_dubbing(m.group(2))
-                        if len(parsed_map) == len(chunk):
-                            translated_chunk = [parsed_map[k] for k in range(len(chunk))]
-                except Exception as g_exc:
-                    print(f"[Gemini Translate Notice]: {g_exc}. Falling back to Google GTX.")
+                results.extend(translated_chunk)
+                if on_batch_progress:
+                    on_batch_progress(min(total, (idx + 1) * batch_size), total)
+            return results
 
-            # 2. Fallback: Direct GTX batch translation
-            if len(translated_chunk) != len(chunk):
-                try:
-                    import urllib.request
-                    import urllib.parse
-                    import json
-                    url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=km&dt=t&q=" + urllib.parse.quote(payload)
-                    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
-                    with urllib.request.urlopen(req, timeout=12) as resp:
-                        data = json.loads(resp.read().decode("utf-8"))
-                        if data and data[0]:
-                            full_str = "".join(item[0] for item in data[0] if item and item[0])
-                            parts = [polish_khmer_for_dubbing(p) for p in full_str.split("@@@")]
-                            if len(parts) == len(chunk) and all(parts):
-                                translated_chunk = parts
-                except Exception as e:
-                    print(f"[Batch Translate Notice]: {e}")
+        # Parallel multi-key path: each saved key translates a batch concurrently!
+        import concurrent.futures
+        import threading
 
-            # Fallback if count mismatch or error: translate concurrently line by line
-            if len(translated_chunk) != len(chunk):
-                import concurrent.futures
-                with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(chunk))) as pool:
-                    translated_chunk = [
-                        polish_khmer_for_dubbing(res) for res in pool.map(translate_text_to_khmer, chunk)
-                    ]
+        ordered_results: List[Optional[List[str]]] = [None] * len(chunks)
+        progress_lock = threading.Lock()
+        completed_lines = 0
 
-            results.extend(translated_chunk)
-            if on_batch_progress:
-                on_batch_progress(min(total, i + batch_size), total)
+        def _worker(idx: int, chunk: List[str]) -> Tuple[int, List[str]]:
+            nonlocal completed_lines
+            translated = self._translate_batch_with_gemini(
+                chunk, cancel_check=cancel_check, start_key_index=idx
+            )
+            if len(translated) != len(chunk):
+                raise RuntimeError(
+                    "Gemini API translation failed or quota exceeded across all saved keys.\n"
+                    "Please verify your Gemini API keys in 🔑 or add another free key."
+                )
+            with progress_lock:
+                completed_lines = min(total, completed_lines + len(chunk))
+                if on_batch_progress:
+                    on_batch_progress(completed_lines, total)
+            return idx, translated
 
-        return results
+        max_workers = min(num_keys, len(chunks), 5)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [pool.submit(_worker, idx, chunk) for idx, chunk in enumerate(chunks)]
+            for fut in concurrent.futures.as_completed(futures):
+                if cancel_check and cancel_check():
+                    raise InterruptedError("Translation cancelled by user.")
+                idx, translated = fut.result()
+                ordered_results[idx] = translated
+
+        final_results: List[str] = []
+        for part in ordered_results:
+            if part:
+                final_results.extend(part)
+        return final_results
 
     def translate_script(
         self,
         source_srt_path: str,
         output_khmer_srt: str,
-        output_khmer_txt: str,
+        output_khmer_txt: Optional[str] = None,
         on_progress: Optional[Callable[[str, int], None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None
     ) -> Tuple[List[TimedSubtitle], str]:
@@ -703,8 +625,9 @@ class DubbingEngine:
             if content:
                 res_list = self.translate_segments_batch([content], batch_size=1, cancel_check=cancel_check)
                 translated = res_list[0] if res_list else content
-            with open(output_khmer_txt, "w", encoding="utf-8") as f:
-                f.write(translated)
+            if output_khmer_txt:
+                with open(output_khmer_txt, "w", encoding="utf-8") as f:
+                    f.write(translated)
             if translated:
                 khmer_segments.append(TimedSubtitle(index=1, start=0.5, end=6.0, text=translated))
             return khmer_segments, translated
@@ -719,7 +642,7 @@ class DubbingEngine:
                 khmer_chars = len(re.findall(r"[\u1780-\u17ff]", full_cached_text))
                 total_chars = max(1, len(re.findall(r"\S", full_cached_text)))
                 if khmer_chars / total_chars >= 0.25:
-                    if not os.path.exists(output_khmer_txt):
+                    if output_khmer_txt and not os.path.exists(output_khmer_txt):
                         with open(output_khmer_txt, "w", encoding="utf-8") as f:
                             f.write(full_cached_text)
                     return cached_segments, full_cached_text
@@ -759,8 +682,6 @@ class DubbingEngine:
                 raise InterruptedError("Translation cancelled by user.")
             khmer_txt = translated_map.get(i, "")
             if not khmer_txt or not khmer_txt.strip():
-                khmer_txt = translate_text_to_khmer(seg.text)
-            if not khmer_txt or not khmer_txt.strip():
                 khmer_txt = seg.text.strip()
 
             khmer_seg = TimedSubtitle(index=seg.index, start=seg.start, end=seg.end, text=khmer_txt)
@@ -781,8 +702,9 @@ class DubbingEngine:
         if not full_khmer_script and segments:
             full_khmer_script = " ".join(s.text for s in segments if s.text).strip()
 
-        with open(output_khmer_txt, "w", encoding="utf-8") as f:
-            f.write(full_khmer_script)
+        if output_khmer_txt:
+            with open(output_khmer_txt, "w", encoding="utf-8") as f:
+                f.write(full_khmer_script)
 
         return khmer_segments, full_khmer_script
 
@@ -899,41 +821,6 @@ class DubbingEngine:
                                 pass
                         time.sleep(0.12 * (attempt + 1))
 
-        # 2. Google Translate Neural Khmer TTS Fallback (Zero external dependencies, 99.99% uptime)
-        if cancel_check and cancel_check():
-            raise InterruptedError("Voice synthesis cancelled by user.")
-        try:
-            import urllib.request
-            import urllib.parse
-            q = urllib.parse.quote(cleaned_text)
-            url = f"https://translate.google.com/translate_tts?ie=UTF-8&q={q}&tl=km&client=tw-ob"
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = resp.read()
-                if len(data) > 100:
-                    if is_man:
-                        tmp_g = output_path + ".g_tmp.mp3"
-                        with open(tmp_g, "wb") as f_out:
-                            f_out.write(data)
-                        try:
-                            subprocess.run([
-                                self.ffmpeg_path, "-nostdin", "-loglevel", "error",
-                                "-i", tmp_g, "-af", "asetrate=44100*0.78,atempo=1.282,aresample=44100",
-                                "-c:a", "libmp3lame", "-b:a", "192k", "-y", output_path
-                            ], capture_output=True, creationflags=0x08000000)
-                        finally:
-                            if os.path.exists(tmp_g):
-                                try:
-                                    os.remove(tmp_g)
-                                except Exception:
-                                    pass
-                    else:
-                        with open(output_path, "wb") as f_out:
-                            f_out.write(data)
-                    return os.path.exists(output_path) and os.path.getsize(output_path) > 100
-        except Exception as g_err:
-            print(f"[Google TTS Fallback Notice]: {g_err}")
-
         return False
 
     def generate_timed_voice(
@@ -961,6 +848,32 @@ class DubbingEngine:
         parts_dir = os.path.join(self.temp_dir, f"tts_session_{session_id}")
         os.makedirs(parts_dir, exist_ok=True)
 
+        try:
+            return self._generate_timed_voice_session(
+                parts_dir=parts_dir,
+                khmer_segments=khmer_segments,
+                voice_type=voice_type,
+                total_video_duration=total_video_duration,
+                output_audio_path=output_audio_path,
+                reference_audio_path=reference_audio_path,
+                on_progress=on_progress,
+                cancel_check=cancel_check,
+            )
+        finally:
+            shutil.rmtree(parts_dir, ignore_errors=True)
+
+    def _generate_timed_voice_session(
+        self,
+        parts_dir: str,
+        khmer_segments: List[TimedSubtitle],
+        voice_type: str,
+        total_video_duration: float,
+        output_audio_path: str,
+        reference_audio_path: Optional[str],
+        on_progress: Optional[Callable[[str, int], None]],
+        cancel_check: Optional[Callable[[], bool]],
+    ) -> str:
+        """Execute sample-exact timed voiceover synthesis inside an isolated temp session directory."""
         # Sanitize khmer_segments timestamps to ensure monotonic order and positive durations
         khmer_segments = [s for s in khmer_segments if s.text and s.text.strip()]
         khmer_segments.sort(key=lambda s: float(s.start))
