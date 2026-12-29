@@ -105,10 +105,9 @@ def merge_incomplete_segments(segments: List[TimedSubtitle]) -> List[TimedSubtit
         combined_dur = nxt.end - curr.start
         curr_ends_sentence = curr.text.endswith(end_puncts)
 
-        # Only merge true mid-phrase micro-fragments with practically zero pause (<= 0.22s)
-        # Never merge across speaker pauses (> 0.22s) or create long >3.5s blocks!
-        is_short_frag = (curr_dur < 1.1 or len(curr.text) < 16)
-        if not curr_ends_sentence and gap <= 0.22 and combined_dur <= 3.5 and is_short_frag and len(curr.text.split()) < 10:
+        # Merge mid-sentence fragments into complete, natural spoken sentences (up to 8s / 24 words)
+        # so dubbed speech flows smoothly without choppy 1-2s stops!
+        if not curr_ends_sentence and gap <= 0.65 and combined_dur <= 8.0 and len(curr.text.split()) < 22:
             joiner = "" if (re.search(r"[\u4e00-\u9fff]$", curr.text) and re.search(r"^[\u4e00-\u9fff]", nxt_txt)) else " "
             curr.text = f"{curr.text}{joiner}{nxt_txt}".strip()
             curr.end = nxt.end
@@ -356,7 +355,7 @@ class DubbingEngine:
         ffmpeg_path: str = "ffmpeg",
         temp_dir: Optional[str] = None,
         voxcpm_engine: Optional[Any] = None,
-        api_key_manager: Optional[Any] = None,
+        antigravity_client: Optional[Any] = None,
     ):
         self.ffmpeg_path = ffmpeg_path
         self.temp_dir = temp_dir or os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "temp")
@@ -368,13 +367,15 @@ class DubbingEngine:
                 self.voxcpm_engine = VoxCPMEngine(ffmpeg_path=self.ffmpeg_path, temp_dir=self.temp_dir)
             except Exception:
                 self.voxcpm_engine = None
-        if api_key_manager is None:
+        if antigravity_client is None:
             try:
-                from .api_keys import ApiKeyManager
-                api_key_manager = ApiKeyManager()
+                from .antigravity_client import AntigravityClient
+                antigravity_client = AntigravityClient()
             except Exception:
-                api_key_manager = None
-        self.api_key_manager = api_key_manager
+                antigravity_client = None
+        self.antigravity_client = antigravity_client
+        from .piper_khmer import PiperKhmerTTS
+        self.piper_tts = PiperKhmerTTS()
 
     def probe_duration(self, audio_file: str) -> float:
         """
@@ -413,184 +414,40 @@ class DubbingEngine:
             pass
         return 0.0
 
-    def _translate_batch_with_gemini(
-        self,
-        chunk: List[str],
-        cancel_check: Optional[Callable[[], bool]] = None,
-        start_key_index: int = 0,
-    ) -> List[str]:
-        """
-        Translate a batch of subtitle lines to natural spoken Khmer using Google Gemini Free-Tier API.
-        Supports multiple API keys with automatic rotation on HTTP 429 / 401 / 403.
-        """
-        import json
-        import urllib.error
-        import urllib.request
-
-        keys = self.api_key_manager.get_gemini_keys() if self.api_key_manager else []
-        if not keys or not chunk:
-            return []
-
-        if start_key_index:
-            offset = start_key_index % len(keys)
-            keys = keys[offset:] + keys[:offset]
-
-        models = getattr(
-            self.api_key_manager,
-            "GEMINI_FREE_MODELS",
-            ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-flash-lite-latest", "gemini-flash-latest"),
-        )
-        prompt = (
-            "You are a professional Cambodian Khmer video dubbing translator. "
-            "Translate each subtitle line in the JSON array below into natural, clear spoken Khmer (ភាសាខ្មែរ) "
-            "suitable for voiceover dubbing.\n"
-            "STRICT RULES:\n"
-            "1. Use 100% pure Khmer script ONLY. NEVER include Thai, Chinese, English, or any other foreign characters.\n"
-            "2. Transliterate foreign names/terms into Khmer script.\n"
-            "3. Preserve the exact number of items and order.\n"
-            'Return ONLY valid JSON matching: {"translations": ["...", ...]}\n\n'
-            f"Input lines ({len(chunk)} items):\n"
-            f"{json.dumps(chunk, ensure_ascii=False)}"
-        )
-
-        body = json.dumps(
-            {
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {
-                    "temperature": 0.2,
-                    "responseMimeType": "application/json",
-                },
-            }
-        ).encode("utf-8")
-
-        for key in keys:
-            if cancel_check and cancel_check():
-                raise InterruptedError("Translation cancelled by user.")
-
-            for model_name in models:
-                url = (
-                    f"https://generativelanguage.googleapis.com/v1beta/models/"
-                    f"{model_name}:generateContent"
-                )
-                req = urllib.request.Request(
-                    url,
-                    data=body,
-                    headers={
-                        "Content-Type": "application/json",
-                        "x-goog-api-key": key,
-                    },
-                    method="POST",
-                )
-                try:
-                    with urllib.request.urlopen(req, timeout=25) as resp:
-                        data = json.loads(resp.read().decode("utf-8"))
-                    text_out = (
-                        data.get("candidates", [{}])[0]
-                        .get("content", {})
-                        .get("parts", [{}])[0]
-                        .get("text", "")
-                        .strip()
-                    )
-                    if not text_out:
-                        continue
-                    parsed = json.loads(text_out)
-                    items = parsed.get("translations") if isinstance(parsed, dict) else parsed
-                    if isinstance(items, list) and len(items) == len(chunk):
-                        cleaned = [polish_khmer_for_dubbing(str(x)) for x in items]
-                        if all(cleaned):
-                            return cleaned
-                except urllib.error.HTTPError as he:
-                    if he.code in (401, 403, 429):
-                        if self.api_key_manager:
-                            self.api_key_manager.advance_gemini_key()
-                        break  # Try next Gemini key
-                except Exception:
-                    continue
-
-        return []
-
     def translate_segments_batch(
         self,
         texts: List[str],
-        batch_size: int = 30,
+        batch_size: int = 75,
         on_batch_progress: Optional[Callable[[int, int], None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None
     ) -> List[str]:
         """
-        High-speed parallel batch translation to Khmer powered by Google Gemini Free-Tier API.
-        Automatically distributes batches across all saved API keys concurrently.
+        Safe, paced batch translation to Khmer using connected Google Account.
         """
-        if not (self.api_key_manager and self.api_key_manager.has_gemini_keys()):
+        if not (self.antigravity_client and self.antigravity_client.is_connected()):
             raise RuntimeError(
-                "No Google Gemini API key configured!\n\n"
-                "Please click the 🔑 button and add at least one free Gemini API key\n"
-                "from https://aistudio.google.com"
+                "Google Account is not connected!\n\n"
+                "Please click the Key icon and sign in with your Gmail account."
             )
 
         total = len(texts)
         if total == 0:
             return []
 
-        chunks = [texts[i : i + batch_size] for i in range(0, total, batch_size)]
-        num_keys = max(1, len(self.api_key_manager.get_gemini_keys()))
-
-        # Sequential fast path for 1 chunk or 1 key
-        if len(chunks) == 1 or num_keys == 1:
-            results: List[str] = []
-            for idx, chunk in enumerate(chunks):
-                if cancel_check and cancel_check():
-                    raise InterruptedError("Translation cancelled by user.")
-                translated_chunk = self._translate_batch_with_gemini(
-                    chunk, cancel_check=cancel_check, start_key_index=idx
-                )
-                if len(translated_chunk) != len(chunk):
-                    raise RuntimeError(
-                        "Gemini API translation failed or quota exceeded across all saved keys.\n"
-                        "Please verify your Gemini API keys in 🔑 or add another free key."
-                    )
-                results.extend(translated_chunk)
-                if on_batch_progress:
-                    on_batch_progress(min(total, (idx + 1) * batch_size), total)
-            return results
-
-        # Parallel multi-key path: each saved key translates a batch concurrently!
-        import concurrent.futures
-        import threading
-
-        ordered_results: List[Optional[List[str]]] = [None] * len(chunks)
-        progress_lock = threading.Lock()
-        completed_lines = 0
-
-        def _worker(idx: int, chunk: List[str]) -> Tuple[int, List[str]]:
-            nonlocal completed_lines
-            translated = self._translate_batch_with_gemini(
-                chunk, cancel_check=cancel_check, start_key_index=idx
-            )
-            if len(translated) != len(chunk):
-                raise RuntimeError(
-                    "Gemini API translation failed or quota exceeded across all saved keys.\n"
-                    "Please verify your Gemini API keys in 🔑 or add another free key."
-                )
-            with progress_lock:
-                completed_lines = min(total, completed_lines + len(chunk))
-                if on_batch_progress:
-                    on_batch_progress(completed_lines, total)
-            return idx, translated
-
-        max_workers = min(num_keys, len(chunks), 5)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = [pool.submit(_worker, idx, chunk) for idx, chunk in enumerate(chunks)]
-            for fut in concurrent.futures.as_completed(futures):
-                if cancel_check and cancel_check():
-                    raise InterruptedError("Translation cancelled by user.")
-                idx, translated = fut.result()
-                ordered_results[idx] = translated
-
-        final_results: List[str] = []
-        for part in ordered_results:
-            if part:
-                final_results.extend(part)
-        return final_results
+        ag_batch_size = max(batch_size, 75)
+        ag_chunks = [texts[i : i + ag_batch_size] for i in range(0, total, ag_batch_size)]
+        results: List[str] = []
+        for idx, chunk in enumerate(ag_chunks):
+            if cancel_check and cancel_check():
+                raise InterruptedError("Translation cancelled by user.")
+            translated_chunk = self.antigravity_client.translate_batch(chunk, cancel_check=cancel_check)
+            if len(translated_chunk) != len(chunk):
+                raise RuntimeError("Translation returned mismatched line count.")
+            cleaned = [polish_khmer_for_dubbing(str(x)) for x in translated_chunk]
+            results.extend(cleaned)
+            if on_batch_progress:
+                on_batch_progress(min(total, (idx + 1) * ag_batch_size), total)
+        return results
 
     def translate_script(
         self,
@@ -719,8 +576,8 @@ class DubbingEngine:
     ) -> bool:
         """
         Synthesize a single line of Khmer speech with strict voice isolation:
-        - When 'Man': 100% male Khmer neural speech (km-KH-PisethNeural) with deep male fallback.
-        - When 'Woman': 100% female Khmer neural speech (km-KH-SreymomNeural) with female fallback.
+        - When 'Man': 100% offline male Khmer speech (Piper VITS ONNX `km_KH-piseth-ep569.onnx`).
+        - When 'Woman': 100% offline female-pitched Khmer speech derived from Piper ONNX.
         - When 'Clone': VoxCPM 2 zero-shot voice cloning matching reference speaker's vocal profile.
         """
         if cancel_check and cancel_check():
@@ -772,56 +629,70 @@ class DubbingEngine:
         else:
             is_man = True
 
-        edge_voice = "km-KH-PisethNeural" if is_man else "km-KH-SreymomNeural"
+        # 1. Offline Piper VITS ONNX Khmer TTS (`km_KH-piseth-ep569.onnx` — zero internet!)
+        if cancel_check and cancel_check():
+            raise InterruptedError("Voice synthesis cancelled by user.")
 
-        # Prepare candidate texts for Edge TTS (prioritize natural Khmer without artificial spaces):
-        candidates = []
-        if re.search(r"[\u1780-\u17ff]", cleaned_text):
-            no_spaces = re.sub(r"(?<=[\u1780-\u17ff])\s+(?=[\u1780-\u17ff])", "", cleaned_text)
-            candidates.append(no_spaces)
-            all_no_spaces = cleaned_text.replace(" ", "")
-            if all_no_spaces not in candidates:
-                candidates.append(all_no_spaces)
-            if not cleaned_text.endswith(("។", ".", "!")):
-                candidates.append(no_spaces + "។")
-        if cleaned_text not in candidates:
-            candidates.append(cleaned_text)
+        speed_mult = 1.0
+        m_rate = re.match(r"^\s*([+-]?\d+(?:\.\d+)?)%\s*$", str(rate or ""))
+        if m_rate:
+            speed_mult = max(0.75, min(1.30, 1.0 + float(m_rate.group(1)) / 100.0))
 
-        rates_to_try = [rate]
-        if rate != "+0%":
-            rates_to_try.append("+0%")
+        # Preserve natural Khmer text with spaces stripped between consecutive Khmer chars for crisp Piper VITS reading
+        piper_text = cleaned_text
+        if re.search(r"[\u1780-\u17ff]", piper_text):
+            piper_text = re.sub(r"(?<=[\u1780-\u17ff])\s+(?=[\u1780-\u17ff])", "", piper_text)
+            if not piper_text.endswith(("។", ".", "!", "?")):
+                piper_text += "។"
 
-        # 1. Edge TTS (High-Quality Authentic Neural Voice with Multi-Rate Fallback & Backoff)
-        for text_cand in candidates:
-            for cur_rate in rates_to_try:
-                for attempt in range(2):
-                    if cancel_check and cancel_check():
-                        raise InterruptedError("Voice synthesis cancelled by user.")
-                    try:
-                        import edge_tts
-                        loop = asyncio.new_event_loop()
-                        asyncio.set_event_loop(loop)
+        temp_wav = output_path if output_path.lower().endswith(".wav") else (output_path + ".piper.wav")
+        try:
+            ok = self.piper_tts.synthesize_to_wav(piper_text, temp_wav, speed_multiplier=speed_mult)
+            if not ok or not os.path.exists(temp_wav) or os.path.getsize(temp_wav) <= 100:
+                return False
+
+            if not is_man:
+                # Woman mode: clean pitch shift (+28%) from Piseth offline voice
+                pitched_wav = output_path + ".woman.wav"
+                cmd_w = [
+                    self.ffmpeg_path, "-nostdin", "-loglevel", "error",
+                    "-i", temp_wav,
+                    "-af", "asetrate=22050*1.28,atempo=0.78125,aresample=44100",
+                    "-ar", "44100", "-ac", "1", "-c:a", "pcm_s16le", "-y", pitched_wav
+                ]
+                subprocess.run(cmd_w, capture_output=True, creationflags=0x08000000)
+                if os.path.exists(pitched_wav) and os.path.getsize(pitched_wav) > 100:
+                    if temp_wav != output_path and os.path.exists(temp_wav):
                         try:
-                            communicate = edge_tts.Communicate(text_cand, edge_voice, rate=cur_rate)
-                            loop.run_until_complete(communicate.save(output_path))
-                        finally:
-                            loop.close()
-                        if os.path.exists(output_path) and os.path.getsize(output_path) > 100:
-                            return True
-                        if os.path.exists(output_path):
-                            try:
-                                os.remove(output_path)
-                            except Exception:
-                                pass
-                    except Exception:
-                        if os.path.exists(output_path):
-                            try:
-                                os.remove(output_path)
-                            except Exception:
-                                pass
-                        time.sleep(0.12 * (attempt + 1))
+                            os.remove(temp_wav)
+                        except Exception:
+                            pass
+                    temp_wav = pitched_wav
 
-        return False
+            if output_path.lower().endswith(".mp3") and temp_wav != output_path:
+                cmd_mp3 = [
+                    self.ffmpeg_path, "-nostdin", "-loglevel", "error",
+                    "-i", temp_wav, "-ar", "44100", "-ac", "1",
+                    "-c:a", "libmp3lame", "-b:a", "192k", "-y", output_path
+                ]
+                subprocess.run(cmd_mp3, capture_output=True, creationflags=0x08000000)
+                if os.path.exists(temp_wav):
+                    try:
+                        os.remove(temp_wav)
+                    except Exception:
+                        pass
+            elif temp_wav != output_path:
+                if os.path.exists(output_path):
+                    try:
+                        os.remove(output_path)
+                    except Exception:
+                        pass
+                os.rename(temp_wav, output_path)
+
+            return os.path.exists(output_path) and os.path.getsize(output_path) > 100
+        except Exception as exc:
+            print(f"[Piper Offline TTS Error]: {exc}")
+            return False
 
     def generate_timed_voice(
         self,
@@ -908,16 +779,12 @@ class DubbingEngine:
             run_command_with_cancel(cmd_silent, cancel_check=cancel_check)
             return output_audio_path
 
-        # Validate that Edge TTS is installed before starting synthesis
-        try:
-            import edge_tts
-        except ImportError:
-            if "clone" not in voice_type.lower():
-                raise RuntimeError(
-                    "Edge TTS is not installed!\n\n"
-                    "Please run in your terminal:\n"
-                    "python -m pip install edge-tts"
-                )
+        # Validate that either Offline Piper ONNX or Online Edge-TTS is available
+        if "clone" not in voice_type.lower() and not self.piper_tts.is_available:
+            raise RuntimeError(
+                "Neither offline Khmer model ('km_KH-piseth-ep569.onnx') nor online 'edge-tts' was found.\n"
+                "Please run: pip install edge-tts"
+            )
 
         # Pre-analyze reference voice timbre in advance so worker threads hit instant memory cache
         if "clone" in voice_type.lower() and reference_audio_path and self.voxcpm_engine:
@@ -975,7 +842,11 @@ class DubbingEngine:
                     print(f"[Synth Worker Notice Line {idx}]: {ex}")
                 return idx, False
 
-            max_workers = min(3, max(1, total_tasks))
+            is_cloud_clone = (
+                "clone" in voice_type.lower()
+                and self.voxcpm_engine is not None
+            )
+            max_workers = 1 if is_cloud_clone else min(3, max(1, total_tasks))
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
                 future_to_idx = {executor.submit(_synth_worker, t): t[0] for t in tasks}
                 for future in concurrent.futures.as_completed(future_to_idx):
@@ -1104,14 +975,15 @@ class DubbingEngine:
 
             actual_dur = len(samples) / float(sr)
 
-            # Fit speech into subtitle duration cleanly while keeping natural sound
-            breathing_room = max(0.03, min(0.10, max_window * 0.05))
-            safe_window = max(0.25, max_window - breathing_room)
-            ideal_limit = min(safe_window, max(target_dur * 1.15, target_dur + 0.15))
+            # Fit speech naturally into available window; avoid rushing/speeding up unless truly needed
+            breathing_room = max(0.03, min(0.08, max_window * 0.04))
+            safe_window = max(0.30, max_window - breathing_room)
+            ideal_limit = safe_window
 
-            if actual_dur > ideal_limit and ideal_limit > 0.25:
+            if actual_dur > ideal_limit * 1.03 and ideal_limit > 0.30:
                 needed_speed = actual_dur / ideal_limit
-                speedup = min(1.85, max(1.04, needed_speed))
+                # Gentle cap (<= 1.18x) so voice always sounds calm and natural, never rushed
+                speedup = min(1.18, max(1.02, needed_speed))
                 accelerated_part = os.path.join(parts_dir, f"accel_part_{i:04d}.wav")
                 cmd = [
                     self.ffmpeg_path,

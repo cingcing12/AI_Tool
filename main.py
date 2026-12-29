@@ -23,8 +23,7 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
-from src.core import VideoEngine, ScriptExtractor, DubbingEngine, VoxCPMEngine, ApiKeyManager
-from src.core.api_keys import parse_api_keys
+from src.core import VideoEngine, ScriptExtractor, DubbingEngine, VoxCPMEngine, AntigravityClient
 from src.core.dubbing_engine import parse_srt_file
 
 
@@ -135,14 +134,21 @@ class LiquidGlassApp:
     def __init__(self):
         self._load_env_keys()
         self.engine = VideoEngine(base_dir=APP_DIR)
-        self.api_key_manager = ApiKeyManager(config_path=os.path.join(APP_DIR, ".api_keys.json"))
-        self.script_extractor = ScriptExtractor(model_size="base", api_key_manager=self.api_key_manager)
-        self.voxcpm_engine = VoxCPMEngine(ffmpeg_path=self.engine.ffmpeg_path, temp_dir=self.engine.temp_dir)
+        self.antigravity_client = AntigravityClient(auth_path=os.path.join(APP_DIR, ".antigravity_auth.json"))
+        self.script_extractor = ScriptExtractor(
+            model_size="base",
+            antigravity_client=self.antigravity_client,
+        )
+        self.voxcpm_engine = VoxCPMEngine(
+            ffmpeg_path=self.engine.ffmpeg_path,
+            temp_dir=self.engine.temp_dir,
+            colab_config_path=os.path.join(APP_DIR, ".colab_config.json"),
+        )
         self.dubbing_engine = DubbingEngine(
             ffmpeg_path=self.engine.ffmpeg_path,
             temp_dir=self.engine.temp_dir,
             voxcpm_engine=self.voxcpm_engine,
-            api_key_manager=self.api_key_manager,
+            antigravity_client=self.antigravity_client,
         )
         self._media_server = _LocalMediaServer()
         self._window: Optional[webview.Window] = None
@@ -150,10 +156,12 @@ class LiquidGlassApp:
         default_downloads = os.path.join(os.path.expanduser("~"), "Downloads")
         self.output_folder = default_downloads if os.path.exists(default_downloads) else os.path.expanduser("~")
 
+        self._voice_prefs_path = os.path.join(APP_DIR, ".voice_prefs.json")
         self.current_video_path: str = ""
         self.original_video_path: Optional[str] = None
-        self.voice_type: str = "Man"
+        self.voice_type: str = "Normal"
         self.custom_reference_audio: Optional[str] = None
+        self._load_voice_prefs()
         self.is_processing: bool = False
         self._cancel_event = threading.Event()
         self._is_maximized: bool = False
@@ -161,6 +169,32 @@ class LiquidGlassApp:
         self.last_dubbed_video: Optional[str] = None
         self.last_dubbed_srt: Optional[str] = None
         self.last_dubbed_audio: Optional[str] = None
+
+    def _load_voice_prefs(self):
+        try:
+            if os.path.exists(self._voice_prefs_path):
+                with open(self._voice_prefs_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                vt = str(data.get("voice_type", "Normal"))
+                self.voice_type = "Clone" if vt.lower() == "clone" else "Normal"
+                ref = data.get("custom_reference_audio")
+                self.custom_reference_audio = ref if (ref and os.path.exists(ref)) else None
+        except Exception:
+            pass
+
+    def _save_voice_prefs(self):
+        try:
+            with open(self._voice_prefs_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "voice_type": self.voice_type,
+                        "custom_reference_audio": self.custom_reference_audio,
+                    },
+                    f,
+                    indent=2,
+                )
+        except Exception:
+            pass
 
     def _load_env_keys(self):
         """Load API keys from .env file in project root into os.environ."""
@@ -190,12 +224,22 @@ class LiquidGlassApp:
         except Exception:
             pass
 
+    def _log(self, tag: str, msg: str):
+        try:
+            ts = time.strftime("%H:%M:%S")
+            print(f"[{ts}] [{tag}] {msg}", flush=True)
+        except Exception:
+            pass
+
     def _set_status(self, msg: str):
+        if msg:
+            self._log("STATUS", msg)
         self._js(f"setStatus({json.dumps(msg)})")
 
     def _set_progress(self, msg: str, pct: int):
         if msg:
-            self._set_status(msg)
+            self._log("PROGRESS", f"{int(pct)}% | {msg}")
+            self._js(f"setStatus({json.dumps(msg)})")
         self._js(f"setProgress({int(pct)})")
 
     def _toast(self, msg: str):
@@ -225,6 +269,12 @@ class LiquidGlassApp:
             DWMWA_WINDOW_CORNER_PREFERENCE = 33
             pref = ctypes.c_int(1 if self._is_maximized else 2)
             ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(pref), ctypes.sizeof(pref))
+            ico_path = os.path.join(APP_DIR, "assets", "app_logo.ico")
+            if os.path.exists(ico_path):
+                hicon = ctypes.windll.user32.LoadImageW(None, ico_path, 1, 0, 0, 0x00000010 | 0x00000040)
+                if hicon:
+                    ctypes.windll.user32.SendMessageW(hwnd, 0x0080, 0, hicon)
+                    ctypes.windll.user32.SendMessageW(hwnd, 0x0080, 1, hicon)
         except Exception:
             pass
 
@@ -269,26 +319,75 @@ class LiquidGlassApp:
             except Exception:
                 pass
         threading.Thread(target=_prewarm, daemon=True).start()
+        has_ready = self.antigravity_client.is_connected()
         return {
-            "has_keys": self.api_key_manager.has_any_keys(),
+            "has_keys": has_ready,
             "voice_type": self.voice_type,
+            "antigravity": self.antigravity_client.get_status(),
         }
 
     def get_api_keys(self):
         return {
-            "groq": self.api_key_manager.get_groq_keys(),
-            "gemini": self.api_key_manager.get_gemini_keys(),
+            "antigravity": self.antigravity_client.get_status(),
+            "colab_url": self.voxcpm_engine.get_colab_url(),
         }
 
-    def save_api_keys(self, groq_raw: str, gemini_raw: str):
-        g_keys = parse_api_keys(groq_raw or "")
-        m_keys = parse_api_keys(gemini_raw or "")
-        self.api_key_manager.save(g_keys, m_keys)
-        has_any = self.api_key_manager.has_any_keys()
-        summary = self.api_key_manager.get_status_summary()
-        self._js(f"setApiKeyBadge({json.dumps(has_any)})")
-        self._set_status(f"API Keys updated ({summary})")
-        return {"has_keys": has_any, "summary": summary}
+    def save_colab_url(self, url: str):
+        cleaned = self.voxcpm_engine.set_colab_url(url)
+        if not cleaned:
+            self._set_status("Colab T4 GPU disconnected")
+            return {"ok": False, "url": "", "cleared": True}
+        res = self.voxcpm_engine.test_colab_connection(cleaned)
+        if res.get("ok"):
+            self._set_status(f"Colab GPU Ready: {res.get('gpu', 'T4')}")
+        else:
+            self._set_status(f"Colab URL saved (offline: {res.get('error', '')})")
+        return res
+
+    def connect_antigravity(self):
+        def _worker():
+            try:
+                self._set_status("Waiting for Gmail sign-in in browser...")
+                status = self.antigravity_client.login_interactive()
+                connected = status.get("connected", False)
+                self._js(f"setApiKeyBadge({json.dumps(connected)})")
+                self._js(f"updateAntigravityUI({json.dumps(status)})")
+                email = status.get("email") or "Gmail Account"
+                self._set_status(f"Gmail connected ({email})")
+                self._toast(f"Gmail Connected: {email}")
+            except Exception as exc:
+                self._set_status(f"Gmail sign-in error: {exc}")
+                self._toast(f"Sign-in failed: {exc}")
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"started": True}
+
+    def toggle_gmail_account(self, email: str, enabled: bool):
+        status = self.antigravity_client.toggle_account(email, enabled)
+        self._js(f"setApiKeyBadge({json.dumps(status.get('connected', False))})")
+        self._js(f"updateAntigravityUI({json.dumps(status)})")
+        return status
+
+    def remove_gmail_account(self, email: str):
+        status = self.antigravity_client.remove_account(email)
+        self._js(f"setApiKeyBadge({json.dumps(status.get('connected', False))})")
+        self._js(f"updateAntigravityUI({json.dumps(status)})")
+        return status
+
+    def refresh_gmail_quota(self, email: Optional[str] = None, force: bool = True):
+        def _worker():
+            status = self.antigravity_client.refresh_quota(email=email, force=bool(force))
+            self._js(f"setApiKeyBadge({json.dumps(status.get('connected', False))})")
+            self._js(f"updateAntigravityUI({json.dumps(status)})")
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"started": True}
+
+    def disconnect_antigravity(self):
+        self.antigravity_client.disconnect()
+        status = self.antigravity_client.get_status()
+        self._js("setApiKeyBadge(false)")
+        self._js(f"updateAntigravityUI({json.dumps(status)})")
+        self._set_status("All Gmail accounts disconnected")
+        return status
 
     # ==========================================
     # Video, Output Folder, Voice & Cache Actions
@@ -334,15 +433,7 @@ class LiquidGlassApp:
             self._set_status("Ready (Cached CC Subtitles Loaded)")
         else:
             self._js("clearSubtitles()")
-            if self.api_key_manager.has_groq_keys() and not self.is_processing:
-                self._set_status("Live CC: Auto-extracting subtitles in background...")
-                threading.Thread(
-                    target=self._auto_live_cc_worker,
-                    args=(selected,),
-                    daemon=True,
-                ).start()
-            else:
-                self._set_status("Ready")
+            self._set_status("Ready")
 
     def _auto_live_cc_worker(self, filepath: str):
         """Automatic live subtitle & Khmer CC generator on Load Video (reuses cache if available)."""
@@ -365,7 +456,7 @@ class LiquidGlassApp:
                 return
 
             if not (os.path.exists(src_srt) and os.path.getsize(src_srt) > 10):
-                self._set_progress("Live CC: Transcribing speech (Groq)...", 8)
+                self._set_progress("Live CC: Transcribing speech...", 8)
                 self.script_extractor.extract_script_to_srt(
                     video_path=filepath,
                     output_srt_path=src_srt,
@@ -379,13 +470,14 @@ class LiquidGlassApp:
 
             self._load_srt_into_player(src_srt)
 
-            if self.api_key_manager.has_gemini_keys():
-                self._set_progress("Live CC: Translating to Khmer (Gemini)...", 55)
+            if self.antigravity_client.is_connected():
+                trans_lbl = "Live CC: Translating to Khmer..."
+                self._set_progress(trans_lbl, 55)
                 self.dubbing_engine.translate_script(
                     source_srt_path=src_srt,
                     output_khmer_srt=khmer_srt,
                     output_khmer_txt=None,
-                    on_progress=lambda m, p: not _stale() and self._set_progress("Live CC: Translating to Khmer (Gemini)...", max(55, min(96, 52 + int(p * 0.44)))),
+                    on_progress=lambda m, p: not _stale() and self._set_progress(trans_lbl, max(55, min(96, 52 + int(p * 0.44)))),
                     cancel_check=_stale,
                 )
                 if _stale():
@@ -415,21 +507,21 @@ class LiquidGlassApp:
             self._set_status(f"Save location: {selected_dir}")
 
     def toggle_voice(self):
-        if self.voice_type == "Man":
-            self.voice_type = "Woman"
-            self._js("setVoiceUI('Woman')")
-        elif self.voice_type == "Woman":
+        if self.voice_type == "Normal":
             self.voice_type = "Clone"
             self._js("setVoiceUI('Clone')")
             self._js("openCloneModal()")
         else:
-            self.voice_type = "Man"
-            self._js("setVoiceUI('Man')")
+            self.voice_type = "Normal"
+            self._js("setVoiceUI('Normal')")
+            self._set_status("Voice: Normal")
+            self._save_voice_prefs()
 
     def handle_clone_choice(self, choice):
         if choice is True:
             self.custom_reference_audio = None
             self._set_status("Voice Clone: Video Audio")
+            self._save_voice_prefs()
         elif choice is False:
             selected = self._open_file_dialog(
                 "Select Reference Voice File",
@@ -438,14 +530,17 @@ class LiquidGlassApp:
             if selected and os.path.exists(selected):
                 self.custom_reference_audio = selected
                 self._set_status(f"Voice Clone: {os.path.basename(selected)}")
+                self._save_voice_prefs()
             else:
-                self.voice_type = "Man"
-                self._js("setVoiceUI('Man')")
-                self._set_status("Voice: Man")
+                self.voice_type = "Normal"
+                self._js("setVoiceUI('Normal')")
+                self._set_status("Voice: Normal")
+                self._save_voice_prefs()
         else:
-            self.voice_type = "Man"
-            self._js("setVoiceUI('Man')")
-            self._set_status("Voice: Man")
+            self.voice_type = "Normal"
+            self._js("setVoiceUI('Normal')")
+            self._set_status("Voice: Normal")
+            self._save_voice_prefs()
 
     def clear_video_cache(self):
         if self.is_processing:
@@ -594,7 +689,7 @@ class LiquidGlassApp:
                         os.remove(preview_srt_path)
                     except Exception:
                         pass
-                self._set_progress("Step 1/4: Extracting spoken script (Groq Whisper)...", 10)
+                self._set_progress("Step 1/4: Extracting spoken script...", 10)
                 self.script_extractor.extract_script_to_srt(
                     video_path=filepath,
                     output_srt_path=source_srt_path,
@@ -698,25 +793,18 @@ class LiquidGlassApp:
 
             os.makedirs(self.output_folder, exist_ok=True)
             final_video_path = os.path.join(self.output_folder, f"{base_name}_dubbed_{voice_tag}.mp4")
-            final_srt_path = os.path.join(self.output_folder, f"{base_name}_dubbed_{voice_tag}_khmer.srt")
-            audio_ext = os.path.splitext(generated_audio)[1] or ".m4a"
-            final_audio_path = os.path.join(self.output_folder, f"{base_name}_dubbed_{voice_tag}_khmer{audio_ext}")
 
             shutil.copy2(preview_video_path, final_video_path)
-            if os.path.exists(preview_srt_path):
-                shutil.copy2(preview_srt_path, final_srt_path)
-            if os.path.exists(generated_audio):
-                shutil.copy2(generated_audio, final_audio_path)
 
             self.last_dubbed_video = final_video_path
-            self.last_dubbed_srt = final_srt_path
-            self.last_dubbed_audio = final_audio_path
+            self.last_dubbed_srt = preview_srt_path if os.path.exists(preview_srt_path) else None
+            self.last_dubbed_audio = None
 
             self._set_progress("Dubbing Complete", 100)
             url = self._media_server.register(final_video_path)
             self._js(f"setVideoSource({json.dumps(url)})")
-            if os.path.exists(final_srt_path):
-                self._load_srt_into_player(final_srt_path)
+            if os.path.exists(preview_srt_path):
+                self._load_srt_into_player(preview_srt_path)
             self._set_status(f"Saved to: {os.path.basename(final_video_path)}")
             self._toast(f"Dubbing Complete! Saved: {os.path.basename(final_video_path)}")
 
@@ -743,7 +831,21 @@ VideoDubbingApp = LiquidGlassApp
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+    print("[APP] Starting Video Translate & Subtitle Studio...", flush=True)
     app = LiquidGlassApp()
+    ag = app.antigravity_client.get_status()
+    accts = ag.get("accounts", [])
+    active_cnt = sum(1 for a in accts if a.get("enabled"))
+    app._log("AUTH", f"Gmail accounts: {active_cnt}/{len(accts)} active")
+    app._log("VOICE", f"Mode: {app.voice_type}" + (f" (ref: {os.path.basename(app.custom_reference_audio)})" if app.custom_reference_audio else ""))
+    app._log("COLAB", app.voxcpm_engine.get_colab_url() or "No Colab URL (will auto-use HF Cloud / local)")
+    app._log("SAVE", f"Export folder: {app.output_folder}")
     html_path = os.path.join(APP_DIR, "src", "ui", "liquid_glass.html")
     win = webview.create_window(
         title="Video Translate & Subtitle Studio",
@@ -762,11 +864,13 @@ def main():
     def _on_loaded():
         app.apply_rounded_corners()
         win.show()
+        app._log("UI", "Window ready")
 
     win.events.loaded += _on_loaded
     win.events.resized += lambda w, h: app.apply_rounded_corners()
     win.events.closed += app._on_closed
-    webview.start(debug=False)
+    icon_path = os.path.join(APP_DIR, "assets", "app_logo.ico")
+    webview.start(debug=False, icon=icon_path if os.path.exists(icon_path) else None)
     app._on_closed()
     os._exit(0)
 

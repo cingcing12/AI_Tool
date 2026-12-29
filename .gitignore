@@ -17,12 +17,16 @@ temp/*
 .temp/
 scratch/
 
-# Local API Keys (Never commit secrets to GitHub)
+# Local API Keys & OAuth Tokens (Never commit secrets to GitHub)
 .api_keys.json
+.antigravity_auth.json
+.colab_config.json
+.voice_prefs.json
 
-# Large FFmpeg Binaries (exceeds GitHub 100MB limit)
+# Large FFmpeg & ONNX Binaries (keep local only, not pushed to GitHub)
 bin/*.exe
 !bin/.gitkeep
+models/
 
 # Archives
 *.7z

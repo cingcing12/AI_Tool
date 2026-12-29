@@ -49,24 +49,27 @@ class ScriptExtractor:
         model_size: str = "base",
         default_language: str = "en-US",
         device: str = "auto",
-        api_key_manager=None,
+        antigravity_client=None,
     ):
         self.model_size = model_size
         self.default_language = default_language
         self.device = device
-        if api_key_manager is None:
-            from .api_keys import ApiKeyManager
-            api_key_manager = ApiKeyManager()
-        self.api_key_manager = api_key_manager
+        if antigravity_client is None:
+            try:
+                from .antigravity_client import AntigravityClient
+                antigravity_client = AntigravityClient()
+            except Exception:
+                antigravity_client = None
+        self.antigravity_client = antigravity_client
 
     def warmup(self):
         """No-op warmup for API-only transcription."""
         return
 
     def get_available_engine(self) -> str:
-        """Return 'groq-whisper' when at least one Groq API key is configured, else 'none'."""
-        if self.api_key_manager and self.api_key_manager.has_groq_keys():
-            return "groq-whisper"
+        """Return 'google-ai' when Gmail account is connected, else 'none'."""
+        if self.antigravity_client and self.antigravity_client.is_connected():
+            return "google-ai"
         return "none"
 
     def extract_script_to_srt(
@@ -107,7 +110,7 @@ class ScriptExtractor:
                         with open(output_srt_path, "w", encoding="utf-8") as f_out:
                             f_out.write(emb_srt)
                     if on_progress:
-                        on_progress("Extracted embedded subtitles! 🎉", 100)
+                        on_progress("Extracted embedded subtitles! ðŸŽ‰", 100)
                     return emb_srt
             elif os.path.exists(sub_tmp):
                 try:
@@ -117,15 +120,14 @@ class ScriptExtractor:
         except Exception:
             pass
 
-        if not (self.api_key_manager and self.api_key_manager.has_groq_keys()):
+        if not (self.antigravity_client and self.antigravity_client.is_connected()):
             raise RuntimeError(
-                "No Groq API key configured!\n\n"
-                "Please click the 🔑 button and add at least one free Groq API key\n"
-                "from https://console.groq.com/keys"
+                "Google Account is not connected!\n\n"
+                "Please click the Key icon and sign in with your Gmail account."
             )
 
         if on_progress:
-            on_progress("Extracting audio track for Groq Whisper API...", 10)
+            on_progress("Extracting audio track for transcription...", 10)
 
         temp_wav = os.path.join(ve.temp_dir, f"transcribe_{int(time.time())}.wav")
         extracted_wav = ve.extract_audio(video_path, temp_wav, enhance_speech=False, cancel_check=cancel_check)
@@ -137,12 +139,8 @@ class ScriptExtractor:
             )
 
         try:
-            srt_content = self._transcribe_groq_api(
-                extracted_wav,
-                ve,
-                language,
-                on_progress,
-                cancel_check=cancel_check,
+            srt_content = self._transcribe_antigravity(
+                extracted_wav, ve, language, on_progress, cancel_check=cancel_check
             )
         finally:
             if temp_wav and os.path.exists(temp_wav):
@@ -152,7 +150,7 @@ class ScriptExtractor:
                     pass
 
         if not srt_content or not srt_content.strip():
-            raise RuntimeError("Groq Whisper API returned no speech segments.")
+            raise RuntimeError("Speech transcription returned no speech segments.")
 
         if output_srt_path:
             try:
@@ -166,11 +164,11 @@ class ScriptExtractor:
                     f.write(srt_content)
 
         if on_progress:
-            on_progress("Groq Whisper transcription complete! 🎉", 100)
+            on_progress("Transcription complete", 100)
 
         return srt_content
 
-    def _transcribe_groq_api(
+    def _transcribe_antigravity(
         self,
         audio_path: str,
         video_engine,
@@ -178,177 +176,93 @@ class ScriptExtractor:
         on_progress: Optional[Callable[[str, int], None]],
         cancel_check: Optional[Callable[[], bool]] = None,
     ) -> str:
-        """
-        Transcribe audio using Groq Free-Tier Whisper API (`whisper-large-v3-turbo` primary,
-        `whisper-large-v3` fallback).
-        Follows GitHub community best practices for Groq Whisper:
-        - Clean 16kHz mono audio (no aggressive filters, 128k MP3 only if > 20MB)
-        - Explicit ISO-639-1 `language="en"` to prevent cross-language drift
-        - No `prompt` injection (prevents Whisper from hallucinating filename/prompt text during pauses)
-        - Default Groq temperature fallback (prevents decoder lockups on tricky 30s windows)
-        - Intact word-level timestamp grouping (never drops words mid-sentence)
-        """
-        keys = self.api_key_manager.get_groq_keys() if self.api_key_manager else []
-        if not keys:
+        """Transcribe audio independently using connected Antigravity OAuth account."""
+        if not (self.antigravity_client and self.antigravity_client.is_connected()):
             return ""
-
         if cancel_check and cancel_check():
-            raise InterruptedError("Groq transcription cancelled.")
-
+            raise InterruptedError("Antigravity transcription cancelled.")
         if on_progress:
-            on_progress("Transcribing via Groq Whisper API...", 30)
+            on_progress("Transcribing speech...", 30)
 
-        upload_path = audio_path
-        temp_audio = None
+        temp_mp3 = os.path.join(video_engine.temp_dir, f"ag_{int(time.time() * 1000)}.mp3")
         try:
-            # Groq free-tier limit is 25MB; compress to clean 128kbps mono MP3 only if > 20MB
-            if os.path.getsize(audio_path) > 20 * 1024 * 1024:
-                temp_mp3 = os.path.join(video_engine.temp_dir, f"groq_{int(time.time() * 1000)}.mp3")
-                cmd_mp3 = [
-                    video_engine.ffmpeg_path, "-nostdin", "-loglevel", "error", "-i", audio_path,
-                    "-ar", "16000", "-ac", "1", "-b:a", "128k", "-y", temp_mp3
-                ]
-                subprocess.run(cmd_mp3, capture_output=True, creationflags=0x08000000)
-                if os.path.exists(temp_mp3) and os.path.getsize(temp_mp3) > 100:
-                    temp_audio = temp_mp3
-                    upload_path = temp_mp3
+            import wave
+            total_dur = 0.0
+            try:
+                with wave.open(audio_path, "rb") as wf:
+                    total_dur = wf.getnframes() / float(max(1, wf.getframerate()))
+            except Exception:
+                total_dur = 0.0
 
-            with open(upload_path, "rb") as af:
-                audio_bytes = af.read()
-            filename = os.path.basename(upload_path)
-            ext = os.path.splitext(filename)[1].lower()
-            mime_type = "audio/mpeg" if ext == ".mp3" else "audio/wav"
+            eff_lang = language.split("-")[0].lower() if language and language.strip() else "auto"
+            chunk_sec = 60.0
+            if total_dur > 75.0:
+                offsets = []
+                cur = 0.0
+                while cur < total_dur - 0.5:
+                    offsets.append(cur)
+                    cur += chunk_sec
+            else:
+                offsets = [0.0]
 
-            last_err = None
-            models = getattr(self.api_key_manager, "GROQ_FREE_MODELS", ("whisper-large-v3-turbo", "whisper-large-v3"))
-            eff_lang = (language or self.default_language or "en").strip()
-            lang_code = eff_lang.split("-")[0].lower() if eff_lang and eff_lang.lower() != "auto" else ""
-
-            for key in keys:
+            all_segs: List[Dict[str, Any]] = []
+            for ci, offset in enumerate(offsets):
                 if cancel_check and cancel_check():
-                    raise InterruptedError("Groq transcription cancelled.")
+                    raise InterruptedError("Antigravity transcription cancelled.")
+                if on_progress:
+                    pct = 30 + int((ci / max(1, len(offsets))) * 50)
+                    on_progress(f"Transcribing speech ({ci + 1}/{len(offsets)})...", pct)
 
-                for model_name in models:
-                    boundary = f"----WebKitFormBoundary{uuid.uuid4().hex}"
-                    parts: List[bytes] = []
+                dur_arg = min(chunk_sec, total_dur - offset) if total_dur > 0 else None
+                cmd_mp3 = [
+                    video_engine.ffmpeg_path, "-nostdin", "-loglevel", "error",
+                ]
+                if len(offsets) > 1:
+                    cmd_mp3.extend(["-ss", f"{offset:.3f}", "-t", f"{chunk_sec:.3f}"])
+                cmd_mp3.extend([
+                    "-i", audio_path,
+                    "-ar", "16000", "-ac", "1", "-b:a", "64k", "-y", temp_mp3
+                ])
+                subprocess.run(cmd_mp3, capture_output=True, creationflags=0x08000000)
 
-                    def _add_field(name: str, val: str) -> None:
-                        parts.append(
-                            f"--{boundary}\r\n"
-                            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
-                            f"{val}\r\n".encode("utf-8")
-                        )
+                upload_path = temp_mp3 if (os.path.exists(temp_mp3) and os.path.getsize(temp_mp3) > 100) else audio_path
+                mime_type = "audio/mpeg" if upload_path == temp_mp3 else "audio/wav"
+                with open(upload_path, "rb") as af:
+                    audio_bytes = af.read()
 
-                    _add_field("model", model_name)
-                    _add_field("response_format", "verbose_json")
-                    _add_field("timestamp_granularities[]", "word")
-                    _add_field("timestamp_granularities[]", "segment")
-                    if lang_code:
-                        _add_field("language", lang_code)
+                segs = self.antigravity_client.transcribe_audio_to_segments(
+                    audio_bytes=audio_bytes,
+                    mime_type=mime_type,
+                    language=eff_lang,
+                    max_duration=dur_arg,
+                    cancel_check=cancel_check,
+                )
+                for s in segs:
+                    st = offset + s["start"]
+                    en = offset + s["end"]
+                    if total_dur > 0:
+                        if st >= total_dur:
+                            continue
+                        en = min(total_dur, en)
+                    if all_segs and st < all_segs[-1]["end"]:
+                        st = all_segs[-1]["end"]
+                    if en <= st:
+                        en = st + 0.3
+                    all_segs.append({"start": st, "end": en, "text": s["text"]})
 
-                    parts.append(
-                        f"--{boundary}\r\n"
-                        f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
-                        f"Content-Type: {mime_type}\r\n\r\n".encode("utf-8")
-                    )
-                    parts.append(audio_bytes)
-                    parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
-                    body = b"".join(parts)
+            if on_progress:
+                on_progress("Formatting short-line subtitles...", 85)
 
-                    req = urllib.request.Request(
-                        "https://api.groq.com/openai/v1/audio/transcriptions",
-                        data=body,
-                        headers={
-                            "Authorization": f"Bearer {key}",
-                            "Content-Type": f"multipart/form-data; boundary={boundary}",
-                            "User-Agent": "VideoTranslateStudio/1.0",
-                        },
-                        method="POST",
-                    )
-
-                    try:
-                        with urllib.request.urlopen(req, timeout=90) as resp:
-                            data = json.loads(resp.read().decode("utf-8"))
-
-                        if on_progress:
-                            on_progress("Formatting short-line subtitles...", 85)
-
-                        srt_entries: List[str] = []
-                        idx = 1
-                        words = data.get("words") or []
-
-                        if words:
-                            # Smean.ai-style short captions (max 9 words or 3.5s per subtitle)
-                            grp: List[dict] = []
-                            for w in words:
-                                w_txt = str(w.get("word", "")).strip()
-                                if not w_txt:
-                                    continue
-                                grp.append(w)
-                                g_start = float(grp[0].get("start", 0.0))
-                                g_end = float(grp[-1].get("end", g_start + 0.5))
-                                ends_punct = w_txt.endswith((".", "?", "!", ","))
-                                if len(grp) >= 9 or (g_end - g_start) >= 3.5 or (ends_punct and len(grp) >= 5):
-                                    line = " ".join(str(x.get("word", "")).strip() for x in grp)
-                                    srt_entries.append(
-                                        f"{idx}\n{seconds_to_srt_timestamp(g_start)} --> {seconds_to_srt_timestamp(max(g_start + 0.4, g_end))}\n{line}\n"
-                                    )
-                                    idx += 1
-                                    grp = []
-                            if grp:
-                                g_start = float(grp[0].get("start", 0.0))
-                                g_end = float(grp[-1].get("end", g_start + 0.5))
-                                line = " ".join(str(x.get("word", "")).strip() for x in grp)
-                                srt_entries.append(
-                                    f"{idx}\n{seconds_to_srt_timestamp(g_start)} --> {seconds_to_srt_timestamp(max(g_start + 0.4, g_end))}\n{line}\n"
-                                )
-                        else:
-                            segments = data.get("segments") or []
-                            for seg in segments:
-                                txt = str(seg.get("text", "")).strip()
-                                if not txt:
-                                    continue
-                                seg_s = float(seg.get("start", 0.0))
-                                seg_e = float(seg.get("end", seg_s + 1.0))
-                                seg_words = txt.split()
-                                if len(seg_words) <= 10:
-                                    srt_entries.append(
-                                        f"{idx}\n{seconds_to_srt_timestamp(seg_s)} --> {seconds_to_srt_timestamp(seg_e)}\n{txt}\n"
-                                    )
-                                    idx += 1
-                                else:
-                                    # Split long segment proportionally into ~8-word chunks
-                                    total_w = len(seg_words)
-                                    for i_w in range(0, total_w, 8):
-                                        chunk_w = seg_words[i_w : i_w + 8]
-                                        c_start = seg_s + (seg_e - seg_s) * (i_w / total_w)
-                                        c_end = seg_s + (seg_e - seg_s) * (min(total_w, i_w + 8) / total_w)
-                                        srt_entries.append(
-                                            f"{idx}\n{seconds_to_srt_timestamp(c_start)} --> {seconds_to_srt_timestamp(c_end)}\n{' '.join(chunk_w)}\n"
-                                        )
-                                        idx += 1
-
-                        if not srt_entries and data.get("text"):
-                            full_txt = str(data.get("text", "")).strip()
-                            if full_txt:
-                                srt_entries.append(f"1\n00:00:00,000 --> 00:00:05,000\n{full_txt}\n")
-
-                        if srt_entries:
-                            return "\n".join(srt_entries)
-                        return ""
-                    except urllib.error.HTTPError as he:
-                        last_err = f"HTTP {he.code}"
-                        if he.code in (401, 403, 429):
-                            if self.api_key_manager:
-                                self.api_key_manager.advance_groq_key()
-                            break
-                    except Exception as exc:
-                        last_err = str(exc)
-
-            raise RuntimeError(f"Groq Whisper API failed: {last_err or 'Unknown error'}")
+            srt_entries: List[str] = []
+            for idx, s in enumerate(all_segs, start=1):
+                srt_entries.append(
+                    f"{idx}\n{seconds_to_srt_timestamp(s['start'])} --> {seconds_to_srt_timestamp(s['end'])}\n{s['text']}\n"
+                )
+            return "\n".join(srt_entries)
         finally:
-            if temp_audio and os.path.exists(temp_audio):
+            if os.path.exists(temp_mp3):
                 try:
-                    os.remove(temp_audio)
+                    os.remove(temp_mp3)
                 except Exception:
                     pass
+

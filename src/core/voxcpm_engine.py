@@ -31,21 +31,297 @@ class VoxCPMEngine:
         model_id: str = DEFAULT_MODEL_ID,
         ffmpeg_path: str = "ffmpeg",
         temp_dir: Optional[str] = None,
-        device: Optional[str] = None
+        device: Optional[str] = None,
+        colab_config_path: Optional[str] = None,
     ):
         self.model_id = model_id
         self.ffmpeg_path = ffmpeg_path
-        self.temp_dir = temp_dir or os.path.join(
-            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-            "temp"
-        )
+        base_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        self.temp_dir = temp_dir or os.path.join(base_root, "temp")
         os.makedirs(self.temp_dir, exist_ok=True)
+        self.colab_config_path = colab_config_path or os.path.join(base_root, ".colab_config.json")
 
         self._model = None
         self._is_loading = False
         self._load_error: Optional[str] = None
         self._device = device
         self._reference_profile_cache = {}
+        self._hf_ref_cache = {}
+        self._hf_cloud_cooldown_until = 0.0
+        self._colab_url = self._load_colab_url()
+        from .piper_khmer import PiperKhmerTTS
+        self._piper_tts = PiperKhmerTTS()
+
+    def _load_colab_url(self) -> str:
+        import json
+        try:
+            if os.path.exists(self.colab_config_path):
+                with open(self.colab_config_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                return str(data.get("colab_url", "")).strip().rstrip("/")
+        except Exception:
+            pass
+        return ""
+
+    def get_colab_url(self) -> str:
+        return self._colab_url
+
+    def set_colab_url(self, url: str) -> str:
+        import json
+        cleaned = (url or "").strip().rstrip("/")
+        self._colab_url = cleaned
+        try:
+            if cleaned:
+                with open(self.colab_config_path, "w", encoding="utf-8") as f:
+                    json.dump({"colab_url": cleaned}, f, indent=2)
+            elif os.path.exists(self.colab_config_path):
+                os.remove(self.colab_config_path)
+        except Exception:
+            pass
+        return self._colab_url
+
+    def test_colab_connection(self, url: Optional[str] = None, retries: int = 4) -> dict:
+        import json
+        import time
+        import urllib.request
+        target = (url if url is not None else self._colab_url).strip().rstrip("/")
+        if not target:
+            return {"ok": False, "error": "No Colab URL set"}
+        if not target.startswith(("http://", "https://")):
+            target = "https://" + target
+
+        last_err = "Unknown error"
+        for attempt in range(max(1, retries)):
+            try:
+                req = urllib.request.Request(f"{target}/health", headers={"User-Agent": "VoxCPM-Client/1.0"})
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                if data.get("status") == "ok":
+                    return {
+                        "ok": True,
+                        "gpu": data.get("gpu", "Colab GPU"),
+                        "model": data.get("model", "VoxCPM2"),
+                        "url": target,
+                    }
+                last_err = f"Unexpected status: {data}"
+            except Exception as exc:
+                last_err = str(exc)
+            if attempt + 1 < retries:
+                time.sleep(1.5)
+        return {"ok": False, "error": last_err, "url": target}
+
+    def _synthesize_via_colab(
+        self,
+        text: str,
+        reference_wav_path: str,
+        output_path: str,
+        cfg_value: float = 2.0,
+        inference_timesteps: int = 10,
+    ) -> bool:
+        import urllib.request
+        url = self._colab_url
+        if not url or not os.path.exists(reference_wav_path):
+            return False
+
+        boundary = f"----VoxCPMColab{uuid.uuid4().hex}"
+        with open(reference_wav_path, "rb") as rf:
+            wav_bytes = rf.read()
+
+        parts = []
+        for k, v in (("text", text), ("cfg_value", str(cfg_value)), ("inference_timesteps", str(inference_timesteps))):
+            parts.append(
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{k}"\r\n\r\n'
+                f"{v}\r\n".encode("utf-8")
+            )
+        parts.append(
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="reference_wav"; filename="ref.wav"\r\n'
+            "Content-Type: audio/wav\r\n\r\n".encode("utf-8")
+        )
+        parts.append(wav_bytes)
+        parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+        body = b"".join(parts)
+
+        req = urllib.request.Request(
+            f"{url}/clone",
+            data=body,
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "User-Agent": "VoxCPM-Client/1.0",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            audio_out = resp.read()
+        if not audio_out or len(audio_out) < 200:
+            return False
+
+        raw_wav = output_path if output_path.lower().endswith(".wav") else output_path + ".colab.wav"
+        with open(raw_wav, "wb") as wf:
+            wf.write(audio_out)
+
+        if output_path.lower().endswith(".mp3") and raw_wav != output_path:
+            cmd = [self.ffmpeg_path, "-nostdin", "-loglevel", "error", "-i", raw_wav, "-c:a", "libmp3lame", "-b:a", "192k", "-y", output_path]
+            subprocess.run(cmd, capture_output=True, creationflags=0x08000000)
+            if os.path.exists(raw_wav):
+                try:
+                    os.remove(raw_wav)
+                except Exception:
+                    pass
+        return os.path.exists(output_path) and os.path.getsize(output_path) > 100
+
+    def _synthesize_via_hf_cloud(
+        self,
+        text: str,
+        reference_wav_path: str,
+        output_path: str,
+        cfg_value: float = 2.0,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> bool:
+        """Auto-fallback to official OpenBMB VoxCPM2 Hugging Face Space demo when no Colab URL is set."""
+        import hashlib
+        import http.cookiejar
+        import json
+        import re
+        import time
+        import urllib.error
+        import urllib.request
+
+        if not reference_wav_path or not os.path.exists(reference_wav_path):
+            return False
+
+        space_url = "https://openbmb-voxcpm-demo.hf.space"
+        with open(reference_wav_path, "rb") as rf:
+            wav_bytes = rf.read()
+        if not wav_bytes:
+            return False
+
+        cj = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+
+        ref_hash = hashlib.sha256(wav_bytes).hexdigest()[:16]
+        remote_ref_path = self._hf_ref_cache.get((space_url, ref_hash))
+        if not remote_ref_path:
+            boundary = f"----HFVoxCPM{uuid.uuid4().hex}"
+            hdr = (
+                f'--{boundary}\r\n'
+                'Content-Disposition: form-data; name="files"; filename="ref.wav"\r\n'
+                'Content-Type: audio/wav\r\n\r\n'
+            ).encode("utf-8")
+            body = hdr + wav_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            up_req = urllib.request.Request(
+                f"{space_url}/gradio_api/upload",
+                data=body,
+                headers={
+                    "Content-Type": f"multipart/form-data; boundary={boundary}",
+                    "User-Agent": "Mozilla/5.0",
+                },
+                method="POST",
+            )
+            with opener.open(up_req, timeout=25) as up_resp:
+                uploaded = json.loads(up_resp.read().decode("utf-8"))
+            if not isinstance(uploaded, list) or not uploaded:
+                return False
+            remote_ref_path = uploaded[0]
+            self._hf_ref_cache[(space_url, ref_hash)] = remote_ref_path
+
+        clean_txt = re.sub(r"\s+", " ", text).strip()
+        if re.search(r"[\u1780-\u17ff]", clean_txt) and not clean_txt.endswith(("។", ".", "!", "?")):
+            clean_txt += "។"
+
+        payload = json.dumps({
+            "data": [
+                clean_txt,
+                "clear natural Khmer speech, natural vocal identity and pitch",
+                {"path": remote_ref_path, "meta": {"_type": "gradio.FileData"}},
+                False,
+                "",
+                float(cfg_value),
+                False,
+                False,
+            ]
+        }).encode("utf-8")
+
+        event_id = None
+        for attempt in range(3):
+            if cancel_check and cancel_check():
+                raise InterruptedError("Cancelled by user.")
+            call_req = urllib.request.Request(
+                f"{space_url}/gradio_api/call/generate",
+                data=payload,
+                headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+                method="POST",
+            )
+            try:
+                with opener.open(call_req, timeout=25) as resp:
+                    ev = json.loads(resp.read().decode("utf-8"))
+                event_id = ev.get("event_id")
+                if event_id:
+                    break
+            except urllib.error.HTTPError as he:
+                if he.code == 503 and attempt < 2:
+                    time.sleep(3.0)
+                    continue
+                raise
+
+        if not event_id:
+            return False
+
+        sse_req = urllib.request.Request(
+            f"{space_url}/gradio_api/call/generate/{event_id}",
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        audio_url = None
+        cur_event = ""
+        with opener.open(sse_req, timeout=180) as sse_resp:
+            for raw_line in sse_resp:
+                if cancel_check and cancel_check():
+                    raise InterruptedError("Cancelled by user.")
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if line.startswith("event:"):
+                    cur_event = line[6:].strip()
+                elif line.startswith("data:") and cur_event == "complete":
+                    data_json = json.loads(line[5:].strip())
+                    if isinstance(data_json, list) and data_json and isinstance(data_json[0], dict):
+                        audio_url = data_json[0].get("url")
+                        if not audio_url and data_json[0].get("path"):
+                            audio_url = f"{space_url}/gradio_api/file={data_json[0]['path']}"
+                    break
+                elif line.startswith("data:") and cur_event == "error":
+                    raise RuntimeError(f"HF Cloud Demo error: {line[5:].strip()}")
+
+        if not audio_url:
+            return False
+
+        dl_req = urllib.request.Request(audio_url, headers={"User-Agent": "Mozilla/5.0"})
+        with opener.open(dl_req, timeout=45) as dl_resp:
+            audio_bytes = dl_resp.read()
+        if not audio_bytes or len(audio_bytes) < 200:
+            return False
+
+        ext = ".mp3" if ".mp3" in audio_url.lower() else ".wav"
+        if output_path.lower().endswith(ext):
+            with open(output_path, "wb") as wf:
+                wf.write(audio_bytes)
+        else:
+            tmp_dl = output_path + f".hf{ext}"
+            try:
+                with open(tmp_dl, "wb") as wf:
+                    wf.write(audio_bytes)
+                cmd = [
+                    self.ffmpeg_path, "-nostdin", "-loglevel", "error",
+                    "-i", tmp_dl, "-ar", "48000", "-ac", "1", "-y", output_path,
+                ]
+                subprocess.run(cmd, capture_output=True, creationflags=0x08000000)
+            finally:
+                if os.path.exists(tmp_dl):
+                    try:
+                        os.remove(tmp_dl)
+                    except Exception:
+                        pass
+
+        return os.path.exists(output_path) and os.path.getsize(output_path) > 100
 
     @property
     def is_available(self) -> bool:
@@ -230,6 +506,19 @@ class VoxCPMEngine:
             self._load_error = "voxcpm package is not installed."
             return False
 
+        # Guard against VRAM overflow on <= 4GB GPUs (e.g. GTX 1650 4GB -> ~5.4s/step hang)
+        try:
+            import torch
+            if not torch.cuda.is_available():
+                self._load_error = "CUDA GPU required for full VoxCPM 2 weights; using fast timbre cloner."
+                return False
+            vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+            if vram_gb < 7.5:
+                self._load_error = f"GPU VRAM ({vram_gb:.1f} GB) < 7.5 GB; using fast real-time timbre cloner."
+                return False
+        except Exception:
+            pass
+
         target_model = model_id or self.model_id
         self._is_loading = True
         self._load_error = None
@@ -363,52 +652,18 @@ class VoxCPMEngine:
             return False
 
         is_man, pitch_hz, ratio = self.analyze_speaker_timbre(reference_wav_path)
-        base_voice = "km-KH-PisethNeural" if is_man else "km-KH-SreymomNeural"
-
         unique_id = f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
-        temp_base = os.path.join(self.temp_dir, f"base_tts_{unique_id}.mp3")
+        temp_base = os.path.join(self.temp_dir, f"base_tts_{unique_id}.wav")
 
-        # Candidate texts for Edge TTS to avoid Microsoft SSML spacing issues in Khmer
-        candidates = []
-        if re.search(r"[\u1780-\u17ff]", cleaned):
-            no_spaces = re.sub(r"(?<=[\u1780-\u17ff])\s+(?=[\u1780-\u17ff])", "", cleaned)
-            candidates.append(no_spaces)
-            all_no_spaces = cleaned.replace(" ", "")
-            if all_no_spaces not in candidates:
-                candidates.append(all_no_spaces)
-        if cleaned not in candidates:
-            candidates.append(cleaned)
+        piper_text = cleaned
+        if re.search(r"[\u1780-\u17ff]", piper_text):
+            piper_text = re.sub(r"(?<=[\u1780-\u17ff])\s+(?=[\u1780-\u17ff])", "", piper_text)
+            if not piper_text.endswith(("។", ".", "!", "?")):
+                piper_text += "។"
 
-        # 1. Synthesize base neural Khmer speech
-        synthesized_with_edge = False
-        for text_cand in candidates:
-            if synthesized_with_edge:
-                break
-            for _ in range(2):
-                if cancel_check and cancel_check():
-                    raise InterruptedError("Voice synthesis cancelled by user.")
-                try:
-                    import edge_tts
-                    loop = asyncio.new_event_loop()
-                    asyncio.set_event_loop(loop)
-                    communicate = edge_tts.Communicate(text_cand, base_voice)
-                    loop.run_until_complete(communicate.save(temp_base))
-                    loop.close()
-                    if os.path.exists(temp_base) and os.path.getsize(temp_base) > 100:
-                        synthesized_with_edge = True
-                        break
-                    if os.path.exists(temp_base):
-                        try:
-                            os.remove(temp_base)
-                        except Exception:
-                            pass
-                except Exception:
-                    if os.path.exists(temp_base):
-                        try:
-                            os.remove(temp_base)
-                        except Exception:
-                            pass
-                    time.sleep(0.04)
+        # 1. Synthesize base offline Khmer speech via Piseth ONNX
+        if not self._piper_tts.synthesize_to_wav(piper_text, temp_base):
+            return False
 
         if not os.path.exists(temp_base) or os.path.getsize(temp_base) <= 100:
             return False
@@ -416,28 +671,33 @@ class VoxCPMEngine:
         if cancel_check and cancel_check():
             raise InterruptedError("Voice synthesis cancelled by user.")
 
-        # 2. Modulate audio with reference speaker's timbre & pitch shift
+        # 2. Modulate audio with reference speaker's timbre & pitch shift (base is 22050 Hz male)
         try:
             ext = os.path.splitext(output_path)[1].lower()
             codec = ["-c:a", "libmp3lame", "-b:a", "192k"] if ext == ".mp3" else ["-c:a", "pcm_s16le"]
+            eff_ratio = ratio if is_man else max(1.15, min(1.42, ratio * 1.28))
 
             # If pitch matches base voice within 6% (0.94 - 1.06), timbre is already identical!
-            if 0.94 <= ratio <= 1.06:
-                if ext == ".mp3":
-                    shutil.copy2(temp_base, output_path)
-                    return True
-                else:
+            if 0.94 <= eff_ratio <= 1.06:
+                if ext == ".wav":
                     cmd = [
-                        self.ffmpeg_path, "-i", temp_base,
+                        self.ffmpeg_path, "-nostdin", "-loglevel", "error", "-i", temp_base,
                         "-ar", "44100", "-ac", "1", *codec, "-y", output_path
                     ]
                     subprocess.run(cmd, capture_output=True, creationflags=0x08000000)
                     return os.path.exists(output_path) and os.path.getsize(output_path) > 100
-
-            # Lightning-fast native FFmpeg pitch modulation (~0.04s)
-            filter_asetrate = f"asetrate=44100*{ratio:.3f},atempo={1.0 / ratio:.3f},aresample=44100"
+                else:
+                    cmd = [
+                        self.ffmpeg_path, "-nostdin", "-loglevel", "error", "-i", temp_base,
+                        "-ar", "44100", "-ac", "1", *codec, "-y", output_path
+                    ]
+                    subprocess.run(cmd, capture_output=True, creationflags=0x08000000)
+                    return os.path.exists(output_path) and os.path.getsize(output_path) > 100
+            # Lightning-fast native FFmpeg pitch modulation
+            filter_asetrate = f"asetrate=22050*{eff_ratio:.3f},atempo={1.0 / eff_ratio:.3f},aresample=44100"
             cmd = [
                 self.ffmpeg_path,
+                "-nostdin", "-loglevel", "error",
                 "-i", temp_base,
                 "-af", filter_asetrate,
                 "-ar", "44100",
@@ -476,7 +736,7 @@ class VoxCPMEngine:
         output_path: str,
         prompt_text: Optional[str] = None,
         cfg_value: float = 2.0,
-        inference_timesteps: int = 4,
+        inference_timesteps: int = 10,
         cancel_check: Optional[Callable[[], bool]] = None
     ) -> bool:
         """
@@ -491,12 +751,50 @@ class VoxCPMEngine:
         if not cleaned_text:
             return False
 
-        # Auto-load VoxCPM 2 model on CUDA if available
+        # Priority 1: Remote Google Colab T4 GPU Server (15GB VRAM, fast neural VoxCPM 2!)
+        if self._colab_url and reference_wav_path and os.path.exists(reference_wav_path):
+            try:
+                if self._synthesize_via_colab(
+                    text=cleaned_text,
+                    reference_wav_path=reference_wav_path,
+                    output_path=output_path,
+                    cfg_value=cfg_value,
+                    inference_timesteps=inference_timesteps,
+                ):
+                    return True
+            except Exception as colab_err:
+                print(f"[Colab VoxCPM2 Notice]: {colab_err}. Falling back to HF Cloud / local.")
+
+        # Priority 2: Auto Cloud Fallback (Official OpenBMB VoxCPM2 HF Space) when no Colab link is set
+        if (
+            not self._colab_url
+            and time.time() >= self._hf_cloud_cooldown_until
+            and reference_wav_path
+            and os.path.exists(reference_wav_path)
+        ):
+            try:
+                if self._synthesize_via_hf_cloud(
+                    text=cleaned_text,
+                    reference_wav_path=reference_wav_path,
+                    output_path=output_path,
+                    cfg_value=cfg_value,
+                    cancel_check=cancel_check,
+                ):
+                    return True
+            except InterruptedError:
+                raise
+            except Exception as hf_err:
+                self._hf_cloud_cooldown_until = time.time() + 180.0
+                print(f"[HF Cloud VoxCPM2 Notice]: {hf_err}. Pausing HF Cloud for 3m & falling back locally.", flush=True)
+
+        # Auto-load VoxCPM 2 model only on GPUs with >= 7.5 GB VRAM (prevents 4GB VRAM overflow/hang)
         if self._model is None and self.is_available:
             try:
                 import torch
                 if torch.cuda.is_available():
-                    self.load_model()
+                    vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+                    if vram_gb >= 7.5:
+                        self.load_model()
             except Exception:
                 pass
 
