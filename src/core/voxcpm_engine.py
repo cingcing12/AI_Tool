@@ -671,43 +671,16 @@ class VoxCPMEngine:
         if cancel_check and cancel_check():
             raise InterruptedError("Voice synthesis cancelled by user.")
 
-        # 2. Modulate audio with reference speaker's timbre & pitch shift (base is 22050 Hz male)
+        # 2. Output clean natural Khmer speech (no artificial pitch-shift distortion)
         try:
             ext = os.path.splitext(output_path)[1].lower()
             codec = ["-c:a", "libmp3lame", "-b:a", "192k"] if ext == ".mp3" else ["-c:a", "pcm_s16le"]
-            eff_ratio = ratio if is_man else max(1.15, min(1.42, ratio * 1.28))
-
-            # If pitch matches base voice within 6% (0.94 - 1.06), timbre is already identical!
-            if 0.94 <= eff_ratio <= 1.06:
-                if ext == ".wav":
-                    cmd = [
-                        self.ffmpeg_path, "-nostdin", "-loglevel", "error", "-i", temp_base,
-                        "-ar", "44100", "-ac", "1", *codec, "-y", output_path
-                    ]
-                    subprocess.run(cmd, capture_output=True, creationflags=0x08000000)
-                    return os.path.exists(output_path) and os.path.getsize(output_path) > 100
-                else:
-                    cmd = [
-                        self.ffmpeg_path, "-nostdin", "-loglevel", "error", "-i", temp_base,
-                        "-ar", "44100", "-ac", "1", *codec, "-y", output_path
-                    ]
-                    subprocess.run(cmd, capture_output=True, creationflags=0x08000000)
-                    return os.path.exists(output_path) and os.path.getsize(output_path) > 100
-            # Lightning-fast native FFmpeg pitch modulation
-            filter_asetrate = f"asetrate=22050*{eff_ratio:.3f},atempo={1.0 / eff_ratio:.3f},aresample=44100"
             cmd = [
-                self.ffmpeg_path,
-                "-nostdin", "-loglevel", "error",
-                "-i", temp_base,
-                "-af", filter_asetrate,
-                "-ar", "44100",
-                "-ac", "1",
-                *codec,
-                "-y", output_path
+                self.ffmpeg_path, "-nostdin", "-loglevel", "error", "-i", temp_base,
+                "-ar", "44100", "-ac", "1", *codec, "-y", output_path
             ]
             subprocess.run(cmd, capture_output=True, creationflags=0x08000000)
 
-            # If pitch modulation filter failed, copy base speech directly
             if not (os.path.exists(output_path) and os.path.getsize(output_path) > 100):
                 shutil.copy2(temp_base, output_path)
 
